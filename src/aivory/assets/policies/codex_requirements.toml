@@ -1,0 +1,7 @@
+# Codex requirements: limits that neither the agent nor a command-line flag
+# can lift. Mounted read-only on /etc/codex/requirements.toml in the container.
+#
+# - approvals can never be switched off ("never" is not allowed)
+# - the sandbox can never be switched off ("danger-full-access" is not allowed)
+allowed_approval_policies = ["on-request"]
+allowed_sandbox_modes = ["read-only", "workspace-write"]

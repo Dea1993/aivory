@@ -1,0 +1,13 @@
+# Only domains reachable from the `agy` container (one per line).
+# A leading dot also matches subdomains.
+generativelanguage.googleapis.com
+cloudcode-pa.googleapis.com
+daily-cloudcode-pa.googleapis.com
+aicode.googleapis.com
+businessaicode.googleapis.com
+aiplatform.googleapis.com
+# Needed only for the Google account (OAuth) login, not for API keys.
+accounts.google.com
+oauth2.googleapis.com
+www.googleapis.com
+antigravity.google

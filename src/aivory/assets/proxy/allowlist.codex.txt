@@ -1,0 +1,5 @@
+# Only domains reachable from the `codex` container (one per line).
+# A leading dot also matches subdomains.
+api.openai.com
+auth.openai.com
+.chatgpt.com

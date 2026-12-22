@@ -1,0 +1,66 @@
+#!/usr/bin/env bash
+# Multi-repo session-git wrapper for aivory.
+# Maps git invocations inside /workspace/<repo> to /home/agent/session-git/<repo>
+# without ever touching the repository's real (masked) .git directory.
+set -euo pipefail
+
+REAL_GIT="${AIVORY_REAL_GIT:-/usr/bin/git}"
+
+if [ "${AIVORY_SESSION_GIT:-1}" != "1" ] || [ -n "${GIT_DIR:-}" ]; then
+  exec "$REAL_GIT" "$@"
+fi
+
+target_dir="$PWD"
+args=("$@")
+i=0
+while [ "$i" -lt "${#args[@]}" ]; do
+  arg="${args[$i]}"
+  case "$arg" in
+    --)
+      break ;;
+    -C)
+      if [ $((i + 1)) -lt "${#args[@]}" ]; then
+        next="${args[$((i + 1))]}"
+        case "$next" in
+          /*) target_dir="$next" ;;
+          *)  target_dir="$target_dir/$next" ;;
+        esac
+        i=$((i + 2))
+        continue
+      fi
+      break ;;
+    -C*)
+      next="${arg#-C}"
+      case "$next" in
+        /*) target_dir="$next" ;;
+        *)  target_dir="$target_dir/$next" ;;
+      esac
+      i=$((i + 1))
+      continue ;;
+    -c|--git-dir|--work-tree|--namespace|--super-prefix|--exec-path|--config-env)
+      i=$((i + 2))
+      continue ;;
+    -*)
+      i=$((i + 1))
+      continue ;;
+    *)
+      break ;;
+  esac
+done
+
+ws_root=$(realpath -m "${AIVORY_WORKSPACE:-/workspace}")
+abs_dir=$(realpath -m "$target_dir")
+sg_root="${AIVORY_SESSION_GIT_ROOT:-$HOME/session-git}"
+
+case "$abs_dir/" in
+  "$ws_root"/*)
+    rel="${abs_dir#"$ws_root"/}"
+    repo_name="${rel%%/*}"
+    if [ -n "$repo_name" ] && [ "$repo_name" != "$abs_dir" ] && [ -f "$sg_root/$repo_name/HEAD" ]; then
+      export GIT_DIR="$sg_root/$repo_name"
+      export GIT_WORK_TREE="$ws_root/$repo_name"
+    fi
+    ;;
+esac
+
+exec "$REAL_GIT" "$@"

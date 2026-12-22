@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+# Generic `make` wrapper for aivory: captures target output into /var/log/aivory
+# so the developer can follow it from the host with `aivory logs <target>`.
+set -uo pipefail
+
+REAL_MAKE="${AIVORY_REAL_MAKE:-/usr/bin/make}"
+LOG_DIR="${AIVORY_LOG_DIR:-/var/log/aivory}"
+
+if [ "${AIVORY_SERVICE_LOGS:-1}" != "1" ] || [ ! -d "$LOG_DIR" ] || [ ! -w "$LOG_DIR" ]; then
+  exec "$REAL_MAKE" "$@"
+fi
+
+target=""
+skip_log=0
+expect_val=0
+for arg in "$@"; do
+  if [ "$expect_val" -eq 1 ]; then
+    expect_val=0
+    continue
+  fi
+  case "$arg" in
+    -n|--dry-run|--just-print|--recon|-q|--question|-v|--version|-h|--help)
+      skip_log=1 ;;
+    -f|--file|--makefile|-C|--directory|-j|--jobs|-I|--include-dir|-o|--old-file|-W|--what-if|-l|--load-average)
+      expect_val=1 ;;
+    -*)
+      ;;
+    *=*)
+      ;;
+    *)
+      if [ -z "$target" ]; then
+        target="$arg"
+      fi ;;
+  esac
+done
+
+if [ "$skip_log" -eq 1 ] || [ -z "$target" ] || [[ ! "$target" =~ ^[A-Za-z0-9_.-]+$ ]]; then
+  exec "$REAL_MAKE" "$@"
+fi
+
+"$REAL_MAKE" "$@" 2>&1 | tee "$LOG_DIR/$target.log"
+exit "${PIPESTATUS[0]}"

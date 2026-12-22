@@ -1,0 +1,8 @@
+# Only domains reachable from the `claude` container (one per line).
+# A leading dot also matches subdomains.
+api.anthropic.com
+# Needed only for the account (OAuth) login, not for API keys.
+console.anthropic.com
+platform.claude.com
+claude.ai
+claude.com
