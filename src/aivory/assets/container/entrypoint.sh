@@ -319,7 +319,7 @@ start_browser() {
           -u WAYLAND_DISPLAY -u XDG_SESSION_TYPE -u AIVORY_CLIPBOARD_SOCK \
         setsid "$chrome" --no-sandbox --test-type --disable-infobars --no-proxy-server \
           --no-first-run --no-default-browser-check --disable-dev-shm-usage --disable-gpu \
-          --disable-extensions --disable-sync --disable-features=Translate,MediaRouter --lang=it-IT \
+          --disable-extensions --disable-sync --disable-features=Translate,MediaRouter --lang=en-US \
           --user-data-dir=/tmp/aivory-waiting-profile \
           --window-position=0,0 --window-size=1440,900 \
           --app="data:text/html;charset=utf-8;base64,$(base64 -w0 "$waiting")" \

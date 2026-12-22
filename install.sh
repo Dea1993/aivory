@@ -29,7 +29,7 @@ die()  { printf '\n%sinstall.sh: %s%s\n' "$red" "$*" "$off" >&2; exit 1; }
 
 [ "$(id -u)" -ne 0 ] || die "run the installer as yourself, not as root"
 
-step "1/4  Prerequisiti"
+step "1/4  Prerequisites"
 command -v python3 >/dev/null || die "python3 is not installed"
 python3 -c 'import sys, venv; sys.exit(0 if sys.version_info >= (3, 11) else 1)' ||
   die "Python >= 3.11 with venv module is required"
@@ -46,30 +46,30 @@ else
   warn "podman is not installed: install podman and podman-compose before running 'aivory build'"
 fi
 
-step "2/4  Ambiente virtuale Python"
+step "2/4  Python virtual environment"
 cd "$av"
 if [ ! -x "$av/.venv/bin/python" ]; then
   python3 -m venv "$av/.venv"
-  ok "creato $av/.venv"
+  ok "created $av/.venv"
 else
-  ok "riuso $av/.venv"
+  ok "reusing $av/.venv"
 fi
 
-step "3/4  Installazione di aivory"
+step "3/4  Installing aivory"
 "$av/.venv/bin/pip" install -e "$av"
-ok "aivory installato in modalità editable"
+ok "aivory installed in editable mode"
 
-step "4/4  Collegamento comando"
+step "4/4  Linking command"
 mkdir -p "$bindir"
 ln -sf "$av/.venv/bin/aivory" "$bindir/aivory"
 ok "$bindir/aivory -> $av/.venv/bin/aivory"
 case ":$PATH:" in
   *":$bindir:"*) launcher="aivory" ;;
-  *) warn "$bindir non è nel tuo PATH (aggiungi: export PATH=\"$bindir:\$PATH\")"; launcher="$bindir/aivory" ;;
+  *) warn "$bindir is not in your PATH (add: export PATH=\"$bindir:\$PATH\")"; launcher="$bindir/aivory" ;;
 esac
 
-printf '\n%sInstallazione completata.%s\n' "$bold$green" "$off"
-info "Prossimi passi:"
-info "  ${bold}${launcher} init${off}     # avvia il wizard TUI (salva la bozza in JSON se interrompi)"
-info "  ${bold}${launcher} build${off}    # costruisce l'immagine minima del profilo"
-info "  ${bold}${launcher} doctor${off}   # esegue l'autotest di sicurezza nel container"
+printf '\n%sInstallation complete.%s\n' "$bold$green" "$off"
+info "Next steps:"
+info "  ${bold}${launcher} init${off}     # launch the TUI wizard (autosaves JSON draft if interrupted)"
+info "  ${bold}${launcher} build${off}    # build the minimal profile image"
+info "  ${bold}${launcher} doctor${off}   # run the security self-test inside the container"

@@ -62,12 +62,12 @@ jq -n \
       slowMo: $slowmo,
       args: ["--no-proxy-server", "--window-position=0,0", "--window-size=1440,900",
              "--disable-dev-shm-usage", "--no-first-run", "--no-default-browser-check",
-             "--disable-features=Translate,MediaRouter", "--lang=it-IT"]
+             "--disable-features=Translate,MediaRouter", "--lang=en-US"]
     },
     contextOptions: ({
       viewport: {width: 1440, height: 810},
       ignoreHTTPSErrors: true,
-      locale: "it-IT"
+      locale: "en-US"
     } + (if $record == null then {} else {recordVideo: $record} end)),
     initScript: [$cursor]
   },
