@@ -321,13 +321,20 @@ class TestWizardLogic(unittest.TestCase):
                 await pilot.pause()
                 self.assertEqual(app2.query_one("#tabs", TabbedContent).active, "tab-services")
 
-            # Verify labels wrap cleanly without clipping on an 80-column viewport.
+            # Verify labels wrap cleanly without clipping and nav-bar doesn't overlap Footer.
             app3 = create_wizard_app(default_name="wrap-check")
             async with app3.run_test(size=(80, 30)) as pilot:
-                from textual.widgets import TabbedContent
+                from textual.widgets import Footer, TabbedContent
 
                 app3.query_one("#tabs", TabbedContent).active = "tab-security"
                 await pilot.pause()
+                nav_bar = app3.query_one("#nav-bar")
+                footer = app3.query_one(Footer)
+                self.assertLessEqual(
+                    nav_bar.region.bottom,
+                    footer.region.y,
+                    f"#nav-bar overlaps Footer: nav={nav_bar.region} footer={footer.region}",
+                )
                 for cls in (".hint", ".section-title", ".switch-label"):
                     for w in app3.query(f"#tab-security {cls}"):
                         self.assertLessEqual(w.size.width, 80, f"{cls} too wide: {w}")

@@ -641,7 +641,8 @@ def create_wizard_app(
         .warn-box { color: $warning; margin: 1 0; }
         .err-box { color: $error; margin: 1 0; }
         .ok-box { color: $success; margin: 1 0; }
-        #nav-bar { height: 3; dock: bottom; padding: 0 1; }
+        #tabs { height: 1fr; }
+        #nav-bar { height: auto; padding: 0 1; }
         #nav-bar Button { margin-right: 1; }
         SelectionList { height: auto; max-height: 12; margin: 0 0 1 0; }
         """
