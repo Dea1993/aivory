@@ -88,12 +88,18 @@ def ensure_podman_socket(sdir: Path, provider: str) -> None:
         raise AivoryRuntimeError(f"Podman API socket not available: {sock}")
 
 
-def compose_cmd(sdir: Path, provider: str, *args: str) -> list[str]:
+def compose_cmd(
+    sdir: Path,
+    provider: str,
+    *args: str,
+    compose_file: Path | None = None,
+) -> list[str]:
     cmd = ["podman", "compose"]
     if provider != "podman-compose":
         cmd.extend(["--project-directory", str(sdir)])
+    cf = compose_file if compose_file is not None else sdir / "compose.yml"
     cmd.extend([
-        "-f", str(sdir / "compose.yml"),
+        "-f", str(cf),
         "-f", str(sdir / "compose.masks.yml"),
         *args,
     ])
@@ -148,14 +154,21 @@ def prepare(
     *,
     scan_keys: bool = False,
     assets_dir: Path = ASSETS_DIR,
+    force_squid: bool = False,
 ) -> tuple[MaskReport, GeneratedArtifacts]:
     sdir.mkdir(parents=True, exist_ok=True)
-    report = generate_masks(profile, sdir, scan_keys=scan_keys)
+    use_squid_override = force_squid and profile.network.internet_access
+    eff_profile = profile.with_squid_override() if use_squid_override else profile
+    compose_filename = "compose.squid.yml" if use_squid_override else "compose.yml"
+    generated_subdir = "generated-squid" if use_squid_override else "generated"
+    report = generate_masks(eff_profile, sdir, scan_keys=scan_keys)
     artifacts = generate_all(
-        profile,
+        eff_profile,
         sdir,
         assets_dir=assets_dir,
         agents_stamp=read_agents_stamp(sdir),
+        compose_filename=compose_filename,
+        generated_subdir=generated_subdir,
     )
     for w in report.warnings:
         print(f"aivory: {w}", file=sys.stderr)
@@ -204,9 +217,20 @@ def ensure_image(
     (sdir / "image.fingerprint").write_text(artifacts.image_fingerprint + "\n", encoding="utf-8")
 
 
-def start_services(profile: Profile, sdir: Path, provider: str, agent: str) -> None:
-    targets = [f"proxy-{agent}", *profile.enabled_services()]
-    cmd = compose_cmd(sdir, provider, "up", "-d", *targets)
+def start_services(
+    profile: Profile,
+    sdir: Path,
+    provider: str,
+    agent: str,
+    *,
+    force_squid: bool = False,
+    compose_file: Path | None = None,
+) -> None:
+    use_squid = force_squid or (not profile.network.internet_access)
+    targets = ([f"proxy-{agent}"] if use_squid else []) + list(profile.enabled_services())
+    if not targets:
+        return
+    cmd = compose_cmd(sdir, provider, "up", "-d", *targets, compose_file=compose_file)
     proc = subprocess.run(cmd, env=_compose_env(), text=True, capture_output=True, check=False)
     if proc.returncode != 0:
         output = (proc.stderr or proc.stdout).strip()
@@ -297,6 +321,7 @@ def run_in_container(
     extra_env: dict[str, str] | None = None,
     cwd: Path | None = None,
     repo_name: str | None = None,
+    compose_file: Path | None = None,
 ) -> int:
     interactive = sys.stdin.isatty() and sys.stdout.isatty()
     tflag = [] if interactive else ["-T"]
@@ -321,6 +346,7 @@ def run_in_container(
             agent,
             mode,
             *args,
+            compose_file=compose_file,
         )
         proc = subprocess.run(cmd, env=_compose_env(), check=False)
         rc = proc.returncode
@@ -342,6 +368,7 @@ def run_browser(
     open_viewer: bool = True,
     prompt: str = "",
     repo_name: str | None = None,
+    compose_file: Path | None = None,
 ) -> int:
     if not profile.features.browser_live:
         raise AivoryRuntimeError(
@@ -361,7 +388,7 @@ def run_browser(
 
     env = _compose_env()
     env["BROWSER_VIEW_AGENT"] = agent
-    up_cmd = compose_cmd(sdir, provider, "up", "-d", "browser-view")
+    up_cmd = compose_cmd(sdir, provider, "up", "-d", "browser-view", compose_file=compose_file)
     up_proc = subprocess.run(up_cmd, env=env, text=True, capture_output=True, check=False)
     if up_proc.returncode != 0:
         raise AivoryRuntimeError(f"Could not start browser viewer: {up_proc.stderr or up_proc.stdout}")
@@ -394,10 +421,11 @@ def run_browser(
             agent_args,
             extra_env=extra_env,
             repo_name=repo_name,
+            compose_file=compose_file,
         )
     finally:
         subprocess.run(
-            compose_cmd(sdir, provider, "stop", "browser-view"),
+            compose_cmd(sdir, provider, "stop", "browser-view", compose_file=compose_file),
             env=_compose_env(),
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -483,14 +511,37 @@ def sidecar_exec(
     return subprocess.run(cmd, env=_compose_env(), check=False).returncode
 
 
-def run_doctor(profile: Profile, sdir: Path, provider: str, agent: str | None = None) -> int:
+def run_doctor(
+    profile: Profile,
+    sdir: Path,
+    provider: str,
+    agent: str | None = None,
+    *,
+    force_squid: bool = False,
+) -> int:
     agents = [agent] if agent else profile.enabled_agents()
-    _, artifacts = prepare(profile, sdir, scan_keys=True)
+    _, artifacts = prepare(profile, sdir, scan_keys=True, force_squid=force_squid)
     ensure_image(profile, sdir, provider, artifacts)
     rc = 0
     for aid in agents:
-        start_services(profile, sdir, provider, aid)
-        cmd = compose_cmd(sdir, provider, "run", "--rm", "-T", aid, "doctor")
+        start_services(
+            profile,
+            sdir,
+            provider,
+            aid,
+            force_squid=force_squid,
+            compose_file=artifacts.compose_path,
+        )
+        cmd = compose_cmd(
+            sdir,
+            provider,
+            "run",
+            "--rm",
+            "-T",
+            aid,
+            "doctor",
+            compose_file=artifacts.compose_path,
+        )
         proc = subprocess.run(cmd, env=_compose_env(), check=False)
         if proc.returncode != 0:
             rc = 1
@@ -607,10 +658,23 @@ def show_status(
     for r in profile.repos:
         wd = f" (workdir: {r.workdir})" if r.workdir else ""
         lines.append(f"  - {r.resolved_name()} [{r.mode}] -> {r.path}{wd}")
+    net_desc = (
+        "direct internet (--squid to restrict)"
+        if profile.network.internet_access
+        else "restricted (Squid allowlist)"
+    )
+    sbx_desc = (
+        f"enabled (approval: {profile.sandbox.approval_policy}, "
+        f"unsandboxed: {'allow' if profile.sandbox.allow_unsandboxed_commands else 'deny'})"
+        if profile.sandbox.enabled
+        else "disabled (Podman only)"
+    )
     lines.extend([
         f"toolchains    : {', '.join(profile.effective_toolchains())}",
         f"sidecars      : {', '.join(profile.enabled_services()) or 'none'}",
         f"forwards      : {', '.join(profile.effective_forwards()) or 'none'}",
+        f"network       : {net_desc}",
+        f"inner sandbox : {sbx_desc}",
         f"browser live  : {'enabled' if profile.features.browser_live else 'disabled'}",
         f"state dir     : {sdir}",
         f"secret masks  : {len(report.dirs_masked)} dirs, {len(report.files_masked)} files, {len(report.readonly_paths)} readonly",

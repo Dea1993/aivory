@@ -96,7 +96,12 @@ def _print_help(explicit_profile: str | None) -> int:
     lines = [
         f"aivory {__version__} — polymorphic rootless Podman sandbox for coding agents",
         "",
-        "Usage: aivory [-p <profile>] [-r <repo>] <command> [args...]",
+        "Usage: aivory [-p <profile>] [-r <repo>] [--squid] <command> [args...]",
+        "",
+        "Global options:",
+        "  -p, --profile <name>           Select profile",
+        "  -r, --repo <name>              Select initial repository",
+        "  --squid                        Force Squid egress restriction for this session only",
         "",
         "Profile & setup:",
         "  init [name] [--fresh]          Create a profile with the TUI wizard (resumes draft)",
@@ -222,6 +227,7 @@ def _cmd_browser(
     args: list[str],
     *,
     repo_name: str | None = None,
+    force_squid: bool = False,
 ) -> int:
     agent, rest = _pick_agent(profile, args)
     print_mode = False
@@ -251,9 +257,16 @@ def _cmd_browser(
             prompt_parts.extend(rest[i:])
             break
 
-    _, artifacts = prepare(profile, sdir)
+    _, artifacts = prepare(profile, sdir, force_squid=force_squid)
     ensure_image(profile, sdir, provider, artifacts)
-    start_services(profile, sdir, provider, agent)
+    start_services(
+        profile,
+        sdir,
+        provider,
+        agent,
+        force_squid=force_squid,
+        compose_file=artifacts.compose_path,
+    )
     return run_browser(
         profile,
         sdir,
@@ -265,6 +278,7 @@ def _cmd_browser(
         open_viewer=open_viewer,
         prompt=" ".join(prompt_parts),
         repo_name=repo_name,
+        compose_file=artifacts.compose_path,
     )
 
 
@@ -272,9 +286,14 @@ def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     explicit_profile: str | None = None
     explicit_repo: str | None = None
+    force_squid = False
 
-    while args and args[0] in ("-p", "--profile", "-r", "--repo"):
+    while args and args[0] in ("-p", "--profile", "-r", "--repo", "--squid"):
         flag = args[0]
+        if flag == "--squid":
+            force_squid = True
+            args = args[1:]
+            continue
         if len(args) < 2:
             return _die(f"{flag} requires a value")
         if flag in ("-p", "--profile"):
@@ -312,7 +331,7 @@ def main(argv: list[str] | None = None) -> int:
                 draft = load_draft(name)
                 if draft is not None:
                     print(
-                        f"aivory: riprendo la bozza salvata per '{name}' (usa --fresh per ricominciare).",
+                        f"aivory: resuming saved draft for '{name}' (use --fresh to start over).",
                         file=sys.stderr,
                     )
             profile = run_wizard(
@@ -324,9 +343,9 @@ def main(argv: list[str] | None = None) -> int:
             )
             if profile is None:
                 print(
-                    f"Bozza salvata. Rilancia `aivory init"
-                    f"{'' if name == 'default' else ' ' + name}` per riprendere "
-                    "(oppure aggiungi `--fresh` per ricominciare)."
+                    f"Draft saved. Re-run `aivory init"
+                    f"{'' if name == 'default' else ' ' + name}` to resume "
+                    "(or add `--fresh` to start over)."
                 )
                 return 1
             path = save_profile(profile)
@@ -354,7 +373,7 @@ def main(argv: list[str] | None = None) -> int:
                 draft = load_draft(draft_key)
                 if draft is not None:
                     print(
-                        f"aivory: riprendo la bozza di modifica per '{existing.name}' (usa --fresh per ricominciare).",
+                        f"aivory: resuming edit draft for '{existing.name}' (use --fresh to start over).",
                         file=sys.stderr,
                     )
             updated = run_wizard(
@@ -365,8 +384,8 @@ def main(argv: list[str] | None = None) -> int:
             )
             if updated is None:
                 print(
-                    f"Bozza di modifica salvata. Rilancia `aivory config {existing.name}` per riprendere "
-                    "(oppure `--fresh` per ricominciare)."
+                    f"Edit draft saved. Re-run `aivory config {existing.name}` to resume "
+                    "(or add `--fresh` to start over)."
                 )
                 return 1
             path = save_profile(updated)
@@ -406,11 +425,19 @@ def main(argv: list[str] | None = None) -> int:
             run_update(profile, sdir, provider)
             return 0
 
+        def _notice_squid() -> None:
+            if force_squid and profile.network.internet_access:
+                print(
+                    "aivory: --squid active for this session (egress restricted via Squid allowlist).",
+                    file=sys.stderr,
+                )
+
         if cmd == "doctor":
             agent_arg = rest[0] if rest else None
             if agent_arg and agent_arg not in profile.enabled_agents():
                 return _die(f"Agent '{agent_arg}' is not enabled in profile '{profile.name}'.")
-            return run_doctor(profile, sdir, provider, agent=agent_arg)
+            _notice_squid()
+            return run_doctor(profile, sdir, provider, agent=agent_arg, force_squid=force_squid)
 
         if cmd == "proxy-log":
             agent, _ = _pick_agent(profile, rest)
@@ -433,21 +460,61 @@ def main(argv: list[str] | None = None) -> int:
             return sidecar_exec(profile, sdir, provider, CLI_SERVICE_MAP[cmd], rest)
 
         if cmd == "browser":
-            return _cmd_browser(profile, sdir, provider, rest, repo_name=explicit_repo)
+            _notice_squid()
+            return _cmd_browser(
+                profile,
+                sdir,
+                provider,
+                rest,
+                repo_name=explicit_repo,
+                force_squid=force_squid,
+            )
 
         if cmd in ("shell", "bash"):
             agent, _ = _pick_agent(profile, rest)
-            _, artifacts = prepare(profile, sdir)
+            _notice_squid()
+            _, artifacts = prepare(profile, sdir, force_squid=force_squid)
             ensure_image(profile, sdir, provider, artifacts)
-            start_services(profile, sdir, provider, agent)
-            return run_in_container(profile, sdir, provider, agent, "shell", repo_name=explicit_repo)
+            start_services(
+                profile,
+                sdir,
+                provider,
+                agent,
+                force_squid=force_squid,
+                compose_file=artifacts.compose_path,
+            )
+            return run_in_container(
+                profile,
+                sdir,
+                provider,
+                agent,
+                "shell",
+                repo_name=explicit_repo,
+                compose_file=artifacts.compose_path,
+            )
 
         if cmd == "login":
             agent, _ = _pick_agent(profile, rest)
-            _, artifacts = prepare(profile, sdir)
+            _notice_squid()
+            _, artifacts = prepare(profile, sdir, force_squid=force_squid)
             ensure_image(profile, sdir, provider, artifacts)
-            start_services(profile, sdir, provider, agent)
-            return run_in_container(profile, sdir, provider, agent, "login", repo_name=explicit_repo)
+            start_services(
+                profile,
+                sdir,
+                provider,
+                agent,
+                force_squid=force_squid,
+                compose_file=artifacts.compose_path,
+            )
+            return run_in_container(
+                profile,
+                sdir,
+                provider,
+                agent,
+                "login",
+                repo_name=explicit_repo,
+                compose_file=artifacts.compose_path,
+            )
 
         if cmd == "run":
             agent, r_args = _pick_agent(profile, rest)
@@ -455,25 +522,76 @@ def main(argv: list[str] | None = None) -> int:
                 r_args = r_args[1:]
             if not r_args:
                 return _die("usage: aivory run [agent] -- <command...>")
-            _, artifacts = prepare(profile, sdir)
+            _notice_squid()
+            _, artifacts = prepare(profile, sdir, force_squid=force_squid)
             ensure_image(profile, sdir, provider, artifacts)
-            start_services(profile, sdir, provider, agent)
-            return run_in_container(profile, sdir, provider, agent, "run", r_args, repo_name=explicit_repo)
+            start_services(
+                profile,
+                sdir,
+                provider,
+                agent,
+                force_squid=force_squid,
+                compose_file=artifacts.compose_path,
+            )
+            return run_in_container(
+                profile,
+                sdir,
+                provider,
+                agent,
+                "run",
+                r_args,
+                repo_name=explicit_repo,
+                compose_file=artifacts.compose_path,
+            )
 
         if cmd in AGENTS:
             if cmd not in profile.enabled_agents():
                 return _die(f"Agent '{cmd}' is not enabled in profile '{profile.name}'.")
-            _, artifacts = prepare(profile, sdir)
+            _notice_squid()
+            _, artifacts = prepare(profile, sdir, force_squid=force_squid)
             ensure_image(profile, sdir, provider, artifacts)
-            start_services(profile, sdir, provider, cmd)
-            return run_in_container(profile, sdir, provider, cmd, "agent", rest, repo_name=explicit_repo)
+            start_services(
+                profile,
+                sdir,
+                provider,
+                cmd,
+                force_squid=force_squid,
+                compose_file=artifacts.compose_path,
+            )
+            return run_in_container(
+                profile,
+                sdir,
+                provider,
+                cmd,
+                "agent",
+                rest,
+                repo_name=explicit_repo,
+                compose_file=artifacts.compose_path,
+            )
 
         # Bare `aivory [args...]` runs default agent.
         agent = profile.default_agent
-        _, artifacts = prepare(profile, sdir)
+        _notice_squid()
+        _, artifacts = prepare(profile, sdir, force_squid=force_squid)
         ensure_image(profile, sdir, provider, artifacts)
-        start_services(profile, sdir, provider, agent)
-        return run_in_container(profile, sdir, provider, agent, "agent", args, repo_name=explicit_repo)
+        start_services(
+            profile,
+            sdir,
+            provider,
+            agent,
+            force_squid=force_squid,
+            compose_file=artifacts.compose_path,
+        )
+        return run_in_container(
+            profile,
+            sdir,
+            provider,
+            agent,
+            "agent",
+            args,
+            repo_name=explicit_repo,
+            compose_file=artifacts.compose_path,
+        )
 
     except (AivoryRuntimeError, ValidationError, FileNotFoundError, RuntimeError, ValueError) as exc:
         return _die(str(exc))

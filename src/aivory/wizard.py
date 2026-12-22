@@ -5,19 +5,59 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, Callable
 
-from .catalog import AGENTS, FEATURES, SERVICES, TOOLCHAINS
+from .catalog import (
+    AGENTS,
+    COMMON_EXCLUDED_COMMANDS,
+    DEFAULT_MASK_PRESET,
+    FEATURES,
+    SERVICES,
+    TOOLCHAINS,
+)
 from .schema import (
+    VALID_APPROVAL_POLICIES,
     AgentConfig,
     FeaturesConfig,
     MaskConfig,
+    NetworkConfig,
     Profile,
     RepoConfig,
     ResourcesConfig,
+    SandboxConfig,
     ServiceConfig,
     ToolchainConfig,
 )
 
-TAB_IDS = ["tab-repos", "tab-agents", "tab-toolchain", "tab-services", "tab-features", "tab-summary"]
+TAB_IDS = [
+    "tab-repos",
+    "tab-agents",
+    "tab-toolchain",
+    "tab-services",
+    "tab-features",
+    "tab-security",
+    "tab-masks",
+    "tab-summary",
+]
+
+PRESET_MASK_DIRS = [d for d in DEFAULT_MASK_PRESET.dir_names if d.lower() != ".git"]
+PRESET_MASK_FILES = list(DEFAULT_MASK_PRESET.file_names)
+PRESET_READONLY_PATHS = list(DEFAULT_MASK_PRESET.readonly_paths)
+PRESET_EXCLUDED_COMMANDS = [cmd for cmd, _ in COMMON_EXCLUDED_COMMANDS]
+PRESET_EXCLUDED_COMMAND_SET = set(PRESET_EXCLUDED_COMMANDS)
+
+
+def compute_mask_excludes(
+    selected_preset_dirs: list[str],
+    selected_preset_files: list[str],
+    selected_preset_ro: list[str],
+) -> tuple[list[str], list[str], list[str]]:
+    """Return (exclude_dir_names, exclude_file_names, exclude_readonly_paths) for unchecked presets."""
+    d_set = {x.lower() for x in selected_preset_dirs}
+    f_set = {x.lower() for x in selected_preset_files}
+    r_set = set(selected_preset_ro)
+    excl_dirs = [d for d in PRESET_MASK_DIRS if d.lower() not in d_set]
+    excl_files = [f for f in PRESET_MASK_FILES if f.lower() not in f_set]
+    excl_ro = [r for r in PRESET_READONLY_PATHS if r not in r_set]
+    return excl_dirs, excl_files, excl_ro
 
 
 def parse_csv_or_space(raw: str) -> list[str]:
@@ -29,6 +69,19 @@ def parse_csv_or_space(raw: str) -> list[str]:
         if item and item not in seen:
             tokens.append(item)
             seen.add(item)
+    return tokens
+
+
+def parse_csv_or_lines(raw: str) -> list[str]:
+    """Split a comma- or newline-separated string into unique items, preserving spaces inside items."""
+    tokens: list[str] = []
+    seen: set[str] = set()
+    for line in raw.splitlines():
+        for part in line.split(","):
+            item = part.strip()
+            if item and item not in seen:
+                tokens.append(item)
+                seen.add(item)
     return tokens
 
 
@@ -78,6 +131,8 @@ def available_commands_for_profile(profile: Profile) -> list[tuple[str, str]]:
         cmds.append(("aivory logs [target]", "Follow output captured by `make <target>`"))
     if any(s in ("postgres", "mariadb", "mysql", "mongodb", "minio") for s in enabled_svcs):
         cmds.append(("aivory db-reset [service]", "Drop and recreate sandbox database volume"))
+    if profile.network.internet_access:
+        cmds.append(("aivory --squid [cmd]", "Force Squid egress restriction for one session"))
     cmds.extend([
         ("aivory doctor [agent]", "Run sandbox self-tests"),
         ("aivory status", "Show profile configuration and running containers"),
@@ -119,20 +174,50 @@ def default_wizard_state(
         },
         "selected_features": [fid for fid, spec in FEATURES.items() if spec.default_enabled],
         "use_default_preset": True,
+        "selected_mask_dirs": list(PRESET_MASK_DIRS),
+        "selected_mask_files": list(PRESET_MASK_FILES),
+        "selected_readonly_paths": list(PRESET_READONLY_PATHS),
         "extra_dir_names": "",
+        "extra_dirs": "",
         "extra_file_names": "",
         "extra_paths": "",
         "exclude_dir_names": "",
         "exclude_file_names": "",
+        "exclude_readonly_paths": "",
         "mem_limit": "4g",
         "cpus": "4",
         "pids_limit": "512",
         "tmp_size": "1g",
+        "internet_access": False,
+        "sandbox_enabled": True,
+        "sandbox_auto_allow_bash": True,
+        "sandbox_allow_unsandboxed": True,
+        "sandbox_approval_policy": "on-request",
+        "sandbox_use_default_excluded": True,
+        "selected_excluded_commands": [],
+        "sandbox_excluded_commands": "",
+        "sandbox_allow_write": "",
+        "sandbox_deny_read": "",
+        "sandbox_network_access": False,
+        "sandbox_allowed_domains": "",
+        "sandbox_allow_local_binding": False,
     }
 
 
 def profile_to_wizard_state(profile: Profile, *, active_tab: str = "tab-repos") -> dict[str, Any]:
     """Convert an existing Profile to a JSON-serializable wizard state dict."""
+    if profile.masks.use_default_preset:
+        ex_d = {x.lower() for x in profile.masks.exclude_dir_names}
+        ex_f = {x.lower() for x in profile.masks.exclude_file_names}
+        ex_r = set(profile.masks.exclude_readonly_paths)
+        sel_mask_dirs = [d for d in PRESET_MASK_DIRS if d.lower() not in ex_d]
+        sel_mask_files = [f for f in PRESET_MASK_FILES if f.lower() not in ex_f]
+        sel_mask_ro = [r for r in PRESET_READONLY_PATHS if r not in ex_r]
+    else:
+        sel_mask_dirs = []
+        sel_mask_files = []
+        sel_mask_ro = []
+
     return {
         "active_tab": active_tab if active_tab in TAB_IDS else "tab-repos",
         "name": profile.name,
@@ -170,15 +255,37 @@ def profile_to_wizard_state(profile: Profile, *, active_tab: str = "tab-repos") 
             fid for fid in FEATURES if getattr(profile.features, fid, False)
         ],
         "use_default_preset": profile.masks.use_default_preset,
+        "selected_mask_dirs": sel_mask_dirs,
+        "selected_mask_files": sel_mask_files,
+        "selected_readonly_paths": sel_mask_ro,
         "extra_dir_names": " ".join(profile.masks.extra_dir_names),
+        "extra_dirs": " ".join(profile.masks.extra_dirs),
         "extra_file_names": " ".join(profile.masks.extra_file_names),
         "extra_paths": " ".join(profile.masks.extra_paths),
         "exclude_dir_names": " ".join(profile.masks.exclude_dir_names),
         "exclude_file_names": " ".join(profile.masks.exclude_file_names),
+        "exclude_readonly_paths": " ".join(profile.masks.exclude_readonly_paths),
         "mem_limit": profile.resources.mem_limit,
         "cpus": profile.resources.cpus,
         "pids_limit": str(profile.resources.pids_limit),
         "tmp_size": profile.resources.tmp_size,
+        "internet_access": profile.network.internet_access,
+        "sandbox_enabled": profile.sandbox.enabled,
+        "sandbox_auto_allow_bash": profile.sandbox.auto_allow_bash,
+        "sandbox_allow_unsandboxed": profile.sandbox.allow_unsandboxed_commands,
+        "sandbox_approval_policy": profile.sandbox.approval_policy,
+        "sandbox_use_default_excluded": profile.sandbox.use_default_excluded_commands,
+        "selected_excluded_commands": [
+            c for c in profile.sandbox.excluded_commands if c in PRESET_EXCLUDED_COMMAND_SET
+        ],
+        "sandbox_excluded_commands": ", ".join(
+            c for c in profile.sandbox.excluded_commands if c not in PRESET_EXCLUDED_COMMAND_SET
+        ),
+        "sandbox_allow_write": " ".join(profile.sandbox.allow_write),
+        "sandbox_deny_read": " ".join(profile.sandbox.deny_read),
+        "sandbox_network_access": profile.sandbox.network_access,
+        "sandbox_allowed_domains": " ".join(profile.sandbox.allowed_domains),
+        "sandbox_allow_local_binding": profile.sandbox.allow_local_binding,
     }
 
 
@@ -207,6 +314,24 @@ def build_profile_from_wizard_state(
     cpus: str,
     pids_limit: str,
     tmp_size: str,
+    extra_dirs: str = "",
+    exclude_readonly_paths: str = "",
+    selected_mask_dirs: list[str] | None = None,
+    selected_mask_files: list[str] | None = None,
+    selected_readonly_paths: list[str] | None = None,
+    internet_access: bool = False,
+    sandbox_enabled: bool = True,
+    sandbox_auto_allow_bash: bool = True,
+    sandbox_allow_unsandboxed: bool = True,
+    sandbox_approval_policy: str = "on-request",
+    sandbox_use_default_excluded: bool = True,
+    selected_excluded_commands: list[str] | None = None,
+    sandbox_excluded_commands: str = "",
+    sandbox_allow_write: str = "",
+    sandbox_deny_read: str = "",
+    sandbox_network_access: bool = False,
+    sandbox_allowed_domains: str = "",
+    sandbox_allow_local_binding: bool = False,
     existing: Profile | None = None,
 ) -> Profile:
     """Construct a Profile from raw wizard form values."""
@@ -267,6 +392,49 @@ def build_profile_from_wizard_state(
         if k in TOOLCHAINS and v.strip()
     }
 
+    if (
+        selected_mask_dirs is not None
+        or selected_mask_files is not None
+        or selected_readonly_paths is not None
+    ):
+        d_sel = selected_mask_dirs if selected_mask_dirs is not None else PRESET_MASK_DIRS
+        f_sel = selected_mask_files if selected_mask_files is not None else PRESET_MASK_FILES
+        r_sel = selected_readonly_paths if selected_readonly_paths is not None else PRESET_READONLY_PATHS
+        if not d_sel and not f_sel and not r_sel:
+            eff_preset = False
+            excl_dirs: list[str] = []
+            excl_files: list[str] = []
+            excl_ro: list[str] = []
+        else:
+            eff_preset = True
+            excl_dirs, excl_files, excl_ro = compute_mask_excludes(d_sel, f_sel, r_sel)
+    else:
+        eff_preset = use_default_preset
+        excl_dirs = parse_csv_or_space(exclude_dir_names)
+        excl_files = parse_csv_or_space(exclude_file_names)
+        excl_ro = (
+            parse_csv_or_space(exclude_readonly_paths)
+            if exclude_readonly_paths
+            else (list(existing.masks.exclude_readonly_paths) if existing else [])
+        )
+
+    eff_extra_dirs = (
+        parse_csv_or_space(extra_dirs)
+        if extra_dirs
+        else (list(existing.masks.extra_dirs) if existing else [])
+    )
+
+    merged_excluded: list[str] = []
+    seen_excl: set[str] = set()
+    for item in [
+        *(selected_excluded_commands or []),
+        *parse_csv_or_lines(sandbox_excluded_commands),
+    ]:
+        clean = item.strip()
+        if clean and clean not in seen_excl:
+            merged_excluded.append(clean)
+            seen_excl.add(clean)
+
     return Profile(
         name=name.strip(),
         default_agent=eff_default,
@@ -284,15 +452,15 @@ def build_profile_from_wizard_state(
         ),
         services=services,
         masks=MaskConfig(
-            use_default_preset=use_default_preset,
+            use_default_preset=eff_preset,
             extra_dir_names=parse_csv_or_space(extra_dir_names),
-            extra_dirs=(list(existing.masks.extra_dirs) if existing else []),
+            extra_dirs=eff_extra_dirs,
             extra_file_names=parse_csv_or_space(extra_file_names),
             extra_paths=parse_csv_or_space(extra_paths),
             extra_readonly_paths=(list(existing.masks.extra_readonly_paths) if existing else []),
-            exclude_dir_names=parse_csv_or_space(exclude_dir_names),
-            exclude_file_names=parse_csv_or_space(exclude_file_names),
-            exclude_readonly_paths=(list(existing.masks.exclude_readonly_paths) if existing else []),
+            exclude_dir_names=excl_dirs,
+            exclude_file_names=excl_files,
+            exclude_readonly_paths=excl_ro,
         ),
         resources=ResourcesConfig(
             mem_limit=mem_limit.strip() or "4g",
@@ -301,6 +469,22 @@ def build_profile_from_wizard_state(
             tmp_size=tmp_size.strip() or "1g",
         ),
         features=features,
+        network=NetworkConfig(
+            internet_access=bool(internet_access),
+        ),
+        sandbox=SandboxConfig(
+            enabled=bool(sandbox_enabled),
+            auto_allow_bash=bool(sandbox_auto_allow_bash),
+            allow_unsandboxed_commands=bool(sandbox_allow_unsandboxed),
+            approval_policy=(sandbox_approval_policy or "on-request").strip(),
+            use_default_excluded_commands=bool(sandbox_use_default_excluded),
+            excluded_commands=merged_excluded,
+            allow_write=parse_csv_or_space(sandbox_allow_write),
+            deny_read=parse_csv_or_space(sandbox_deny_read),
+            network_access=bool(sandbox_network_access),
+            allowed_domains=parse_csv_or_space(sandbox_allowed_domains),
+            allow_local_binding=bool(sandbox_allow_local_binding),
+        ),
     )
 
 
@@ -343,6 +527,10 @@ def wizard_state_to_profile(
         else:
             repos.append(RepoConfig(path=path, name=name, mode=mode, workdir=workdir))
 
+    raw_sel_d = state.get("selected_mask_dirs")
+    raw_sel_f = state.get("selected_mask_files")
+    raw_sel_r = state.get("selected_readonly_paths")
+    raw_sel_excl = state.get("selected_excluded_commands")
     return build_profile_from_wizard_state(
         name=str(state.get("name", "default")),
         repos=repos,
@@ -359,14 +547,32 @@ def wizard_state_to_profile(
         selected_features=list(state.get("selected_features", [])),
         use_default_preset=bool(state.get("use_default_preset", True)),
         extra_dir_names=str(state.get("extra_dir_names", "")),
+        extra_dirs=str(state.get("extra_dirs", "")),
         extra_file_names=str(state.get("extra_file_names", "")),
         extra_paths=str(state.get("extra_paths", "")),
         exclude_dir_names=str(state.get("exclude_dir_names", "")),
         exclude_file_names=str(state.get("exclude_file_names", "")),
+        exclude_readonly_paths=str(state.get("exclude_readonly_paths", "")),
+        selected_mask_dirs=list(raw_sel_d) if isinstance(raw_sel_d, list) else None,
+        selected_mask_files=list(raw_sel_f) if isinstance(raw_sel_f, list) else None,
+        selected_readonly_paths=list(raw_sel_r) if isinstance(raw_sel_r, list) else None,
         mem_limit=str(state.get("mem_limit", "4g")),
         cpus=str(state.get("cpus", "4")),
         pids_limit=str(state.get("pids_limit", "512")),
         tmp_size=str(state.get("tmp_size", "1g")),
+        internet_access=bool(state.get("internet_access", False)),
+        sandbox_enabled=bool(state.get("sandbox_enabled", True)),
+        sandbox_auto_allow_bash=bool(state.get("sandbox_auto_allow_bash", True)),
+        sandbox_allow_unsandboxed=bool(state.get("sandbox_allow_unsandboxed", True)),
+        sandbox_approval_policy=str(state.get("sandbox_approval_policy", "on-request")),
+        sandbox_use_default_excluded=bool(state.get("sandbox_use_default_excluded", True)),
+        selected_excluded_commands=list(raw_sel_excl) if isinstance(raw_sel_excl, list) else None,
+        sandbox_excluded_commands=str(state.get("sandbox_excluded_commands", "")),
+        sandbox_allow_write=str(state.get("sandbox_allow_write", "")),
+        sandbox_deny_read=str(state.get("sandbox_deny_read", "")),
+        sandbox_network_access=bool(state.get("sandbox_network_access", False)),
+        sandbox_allowed_domains=str(state.get("sandbox_allowed_domains", "")),
+        sandbox_allow_local_binding=bool(state.get("sandbox_allow_local_binding", False)),
         existing=existing,
     )
 
@@ -412,26 +618,32 @@ def create_wizard_app(
         base_state = default_wizard_state(default_name, initial_repo)
 
     class AivoryWizardApp(App[Profile | None]):
-        TITLE = "aivory — Configurazione profilo sandbox"
+        TITLE = "aivory — Sandbox Profile Configuration"
         BINDINGS = [
-            Binding("ctrl+s", "save_profile", "Salva", show=True),
-            Binding("ctrl+q", "cancel", "Salva bozza & esci", show=True),
-            Binding("escape", "cancel", "Salva bozza & esci", show=False),
+            Binding("ctrl+s", "save_profile", "Save", show=True),
+            Binding("ctrl+q", "cancel", "Save draft & quit", show=True),
+            Binding("escape", "cancel", "Save draft & quit", show=False),
         ]
         CSS = """
         Screen { layout: vertical; }
-        .section-title { text-style: bold; margin: 1 0 0 0; color: $accent; }
+        .section-title { text-style: bold; margin: 1 0 0 0; color: $accent; width: 100%; height: auto; }
+        .hint { color: $text-muted; margin: 0 0 1 0; width: 100%; height: auto; }
         .row { height: auto; margin: 0 0 1 0; }
         .row Input { width: 1fr; margin-right: 1; }
         .row Select { width: 18; margin-right: 1; }
-        .field-label { width: 22; padding-top: 1; }
+        .switch-row { height: auto; margin: 0 0 1 0; align-vertical: middle; }
+        .switch-row Switch { margin-right: 2; }
+        .switch-label { width: 1fr; height: auto; }
+        .field-label { width: 24; height: auto; padding-top: 1; }
+        #summary-text { width: 100%; height: auto; }
+        #repo-msg { width: 100%; height: auto; }
         #repo-table { height: 8; margin: 1 0; }
         .warn-box { color: $warning; margin: 1 0; }
         .err-box { color: $error; margin: 1 0; }
         .ok-box { color: $success; margin: 1 0; }
         #nav-bar { height: 3; dock: bottom; padding: 0 1; }
         #nav-bar Button { margin-right: 1; }
-        SelectionList { height: auto; max-height: 14; margin: 0 0 1 0; }
+        SelectionList { height: auto; max-height: 12; margin: 0 0 1 0; }
         """
 
         def __init__(self) -> None:
@@ -464,31 +676,48 @@ def create_wizard_app(
 
             yield Header()
             with TabbedContent(id="tabs"):
-                with TabPane("1. Profilo & Repo", id="tab-repos"):
+                with TabPane("1. Profile & Repos", id="tab-repos"):
                     with VerticalScroll():
-                        yield Label("Nome profilo (minuscolo, a-z 0-9 _ -)", classes="section-title")
+                        yield Label("Profile name", classes="section-title")
+                        yield Label(
+                            "Lowercase letters, digits, underscores, or hyphens (a-z, 0-9, _, -).",
+                            classes="hint",
+                        )
                         yield Input(
                             value=str(st.get("name", default_name)),
-                            placeholder="es. my-project",
+                            placeholder="e.g. my-project",
                             id="inp-name",
                         )
-                        yield Label("Repository montati (1 o più)", classes="section-title")
+                        yield Label("Mounted repositories (1 or more)", classes="section-title")
+                        yield Label(
+                            "Mount repos as 'rw' (writable, isolated session-git) or 'ro' (read-only reference).",
+                            classes="hint",
+                        )
                         yield DataTable(id="repo-table", cursor_type="row")
                         with Horizontal(classes="row"):
-                            yield Button("Inverti rw/ro", id="btn-repo-toggle")
-                            yield Button("Rimuovi selezionato", id="btn-repo-rm", variant="error")
-                        yield Label("Aggiungi repository", classes="section-title")
+                            yield Button("Toggle rw/ro", id="btn-repo-toggle")
+                            yield Button("Remove selected", id="btn-repo-rm", variant="error")
+                        yield Label("Add repository", classes="section-title")
+                        yield Label(
+                            "Optional workdir is a relative subfolder inside the repo to start in "
+                            "(leave empty to start at the repo root).",
+                            classes="hint",
+                        )
                         with Horizontal(classes="row"):
-                            yield Input(placeholder="Percorso host (es. ~/Projects/app)", id="inp-repo-path")
-                            yield Input(placeholder="Nome opzionale", id="inp-repo-name")
+                            yield Input(placeholder="Host path (e.g. ~/Projects/app)", id="inp-repo-path")
+                            yield Input(placeholder="Optional name", id="inp-repo-name")
                             yield Select([("rw", "rw"), ("ro", "ro")], value="rw", id="sel-repo-mode")
-                            yield Input(placeholder="Workdir opz.", id="inp-repo-workdir")
-                            yield Button("Aggiungi", id="btn-repo-add", variant="primary")
+                            yield Input(placeholder="Optional workdir", id="inp-repo-workdir")
+                            yield Button("Add", id="btn-repo-add", variant="primary")
                         yield Static("", id="repo-msg")
 
-                with TabPane("2. Agenti", id="tab-agents"):
+                with TabPane("2. Agents", id="tab-agents"):
                     with VerticalScroll():
-                        yield Label("Agenti AI da installare nell'immagine", classes="section-title")
+                        yield Label("AI agents to install in the image", classes="section-title")
+                        yield Label(
+                            "Only selected agents are installed so the sandbox image stays minimal.",
+                            classes="hint",
+                        )
                         yield SelectionList[str](
                             *[
                                 (f"{spec.label} — {spec.description}", aid, aid in sel_agents)
@@ -496,26 +725,34 @@ def create_wizard_app(
                             ],
                             id="list-agents",
                         )
-                        yield Label("Agente predefinito", classes="section-title")
+                        yield Label("Default agent", classes="section-title")
+                        yield Label(
+                            "Launched when running bare `aivory` without specifying an agent.",
+                            classes="hint",
+                        )
                         def_agent = str(st.get("default_agent", "claude"))
                         yield Select(
                             [(spec.label, aid) for aid, spec in AGENTS.items()],
                             value=(def_agent if def_agent in AGENTS else "claude"),
                             id="sel-default-agent",
                         )
-                        yield Label("Modelli (opzionale, vuoto = default CLI)", classes="section-title")
+                        yield Label("Models (optional — leave empty for CLI default)", classes="section-title")
                         for aid, spec in AGENTS.items():
                             with Horizontal(classes="row"):
                                 yield Label(f"{spec.label}:", classes="field-label")
                                 yield Input(
                                     value=str(agent_models.get(aid, spec.default_model)),
-                                    placeholder="es. opus",
+                                    placeholder="e.g. opus",
                                     id=f"inp-model-{aid}",
                                 )
 
                 with TabPane("3. Toolchain", id="tab-toolchain"):
                     with VerticalScroll():
-                        yield Label("Preset toolchain e pacchetti di sistema", classes="section-title")
+                        yield Label("Toolchain presets and system packages", classes="section-title")
+                        yield Label(
+                            "Required dependencies (e.g. Node.js for Claude/Codex or Playwright) are added automatically.",
+                            classes="hint",
+                        )
                         yield SelectionList[str](
                             *[
                                 (f"{spec.label} [{spec.category}] — {spec.description}", tid, tid in sel_tcs)
@@ -523,7 +760,7 @@ def create_wizard_app(
                             ],
                             id="list-toolchains",
                         )
-                        yield Label("Versioni toolchain (opzionale)", classes="section-title")
+                        yield Label("Toolchain versions (optional)", classes="section-title")
                         for tid, spec in TOOLCHAINS.items():
                             if not spec.versionable:
                                 continue
@@ -534,30 +771,34 @@ def create_wizard_app(
                                     placeholder=spec.default_version,
                                     id=f"inp-ver-{tid}",
                                 )
-                        yield Label("Pacchetti extra (separati da spazio o virgola)", classes="section-title")
+                        yield Label("Extra packages (space- or comma-separated)", classes="section-title")
                         yield Input(
                             value=str(st.get("extra_apt", "")),
-                            placeholder="extra_apt (es. jq sqlite3 libpq-dev)",
+                            placeholder="extra_apt (e.g. jq sqlite3 libpq-dev)",
                             id="inp-extra-apt",
                         )
                         yield Input(
                             value=str(st.get("extra_pip", "")),
-                            placeholder="extra_pip (es. httpx black)",
+                            placeholder="extra_pip (e.g. httpx black)",
                             id="inp-extra-pip",
                         )
                         yield Input(
                             value=str(st.get("extra_npm", "")),
-                            placeholder="extra_npm (es. typescript tsx)",
+                            placeholder="extra_npm (e.g. typescript tsx)",
                             id="inp-extra-npm",
                         )
 
-                with TabPane("4. Servizi", id="tab-services"):
+                with TabPane("4. Services", id="tab-services"):
                     with VerticalScroll():
-                        yield Label("Servizi sidecar isolati (rete internal + forward su localhost)", classes="section-title")
+                        yield Label("Isolated sidecar services", classes="section-title")
+                        yield Label(
+                            "Run on an internal Podman network and forwarded to localhost inside the agent container.",
+                            classes="hint",
+                        )
                         yield SelectionList[str](
                             *[
                                 (
-                                    f"{spec.label} (porte: {', '.join(str(p) for p in spec.ports)}) — {spec.description}",
+                                    f"{spec.label} (ports: {', '.join(str(p) for p in spec.ports)}) — {spec.description}",
                                     sid,
                                     sid in sel_svcs,
                                 )
@@ -565,9 +806,13 @@ def create_wizard_app(
                             ],
                             id="list-services",
                         )
-                        yield Button("Auto-seleziona client DB consigliati", id="btn-suggest-clients")
+                        yield Button("Auto-select recommended DB clients", id="btn-suggest-clients")
                         yield Static("", id="svc-warn", classes="warn-box")
-                        yield Label("Init SQL opzionale (schema/seed anonimizzati)", classes="section-title")
+                        yield Label("Optional SQL init (anonymized schema/seed)", classes="section-title")
+                        yield Label(
+                            "Mount a single .sql file or a directory loaded when the database volume is first created.",
+                            classes="hint",
+                        )
                         for sid, spec in SERVICES.items():
                             if not spec.supports_init_dir:
                                 continue
@@ -575,13 +820,17 @@ def create_wizard_app(
                                 yield Label(f"{spec.label} init_dir:", classes="field-label")
                                 yield Input(
                                     value=str(svc_inits.get(sid, "")),
-                                    placeholder="/percorso/schema.sql o cartella/",
+                                    placeholder="/path/to/schema.sql or folder/",
                                     id=f"inp-init-{sid}",
                                 )
 
-                with TabPane("5. Strumenti & Maschere", id="tab-features"):
+                with TabPane("5. Features & Resources", id="tab-features"):
                     with VerticalScroll():
-                        yield Label("Strumenti e funzionalità aivory da abilitare", classes="section-title")
+                        yield Label("aivory features to enable", classes="section-title")
+                        yield Label(
+                            "Toggle session isolation helpers, persistent memory, clipboard bridge, live browser, and logs.",
+                            classes="hint",
+                        )
                         yield SelectionList[str](
                             *[
                                 (f"{spec.label} — {spec.description}", fid, fid in sel_feats)
@@ -589,69 +838,258 @@ def create_wizard_app(
                             ],
                             id="list-features",
                         )
-                        yield Label("Maschere segreti (.git resta sempre mascherata)", classes="section-title")
+                        yield Label("Container resource limits", classes="section-title")
+                        yield Label(
+                            "Max RAM (MEM), CPU cores (CPUs), processes/threads (PIDs), and /tmp RAM disk (TMP) "
+                            "enforced by Podman Linux cgroups (set to 0 to disable a limit).",
+                            classes="hint",
+                        )
                         with Horizontal(classes="row"):
-                            yield Label("Usa preset generico di default:", classes="field-label")
+                            yield Input(value=str(st.get("mem_limit", "4g")), placeholder="MEM (e.g. 4g)", id="inp-mem")
+                            yield Input(value=str(st.get("cpus", "4")), placeholder="CPUs (e.g. 4)", id="inp-cpus")
+                            yield Input(value=str(st.get("pids_limit", "512")), placeholder="PIDs", id="inp-pids")
+                            yield Input(value=str(st.get("tmp_size", "1g")), placeholder="TMP (e.g. 1g)", id="inp-tmp")
+
+                with TabPane("6. Network & Sandbox", id="tab-security"):
+                    with VerticalScroll():
+                        yield Label("Container network access", classes="section-title")
+                        yield Label(
+                            "Off (recommended): egress restricted through Squid to the agent provider allowlist only; "
+                            "web tools are disabled. On: direct internet egress and web tools enabled. "
+                            "You can always force Squid for a single launch with `aivory --squid`.",
+                            classes="hint",
+                        )
+                        with Horizontal(classes="switch-row"):
                             yield Switch(
-                                value=bool(st.get("use_default_preset", True)),
-                                id="sw-preset",
+                                value=bool(st.get("internet_access", False)),
+                                id="sw-internet-access",
+                            )
+                            yield Label(
+                                "Enable direct internet access (bypass Squid by default for this profile)",
+                                classes="switch-label",
+                            )
+
+                        yield Label("Inner bubblewrap sandbox (bwrap / codex sandbox / agy --sandbox)", classes="section-title")
+                        yield Label(
+                            "Adds a second sandbox layer inside the Podman container. Disable only if nested "
+                            "bubblewrap conflicts with your workload; Podman isolation and secret masks remain active.",
+                            classes="hint",
+                        )
+                        with Horizontal(classes="switch-row"):
+                            yield Switch(
+                                value=bool(st.get("sandbox_enabled", True)),
+                                id="sw-sandbox-enabled",
+                            )
+                            yield Label(
+                                "Enable inner bubblewrap sandbox (off = Podman container isolation only)",
+                                classes="switch-label",
+                            )
+                        with Horizontal(classes="switch-row"):
+                            yield Switch(
+                                value=bool(st.get("sandbox_auto_allow_bash", True)),
+                                id="sw-sandbox-auto-bash",
+                            )
+                            yield Label(
+                                "Auto-allow sandboxed shell commands (autoAllowBashIfSandboxed / proceed-in-sandbox)",
+                                classes="switch-label",
+                            )
+                        with Horizontal(classes="switch-row"):
+                            yield Switch(
+                                value=bool(st.get("sandbox_allow_unsandboxed", True)),
+                                id="sw-sandbox-allow-unsandboxed",
+                            )
+                            yield Label(
+                                "Allow requests to bypass the inner sandbox with approval (allowUnsandboxedCommands)",
+                                classes="switch-label",
+                            )
+                        with Horizontal(classes="row"):
+                            yield Label("Codex approval policy:", classes="field-label")
+                            ap_val = str(st.get("sandbox_approval_policy", "on-request"))
+                            yield Select(
+                                [(p, p) for p in VALID_APPROVAL_POLICIES],
+                                value=(ap_val if ap_val in VALID_APPROVAL_POLICIES else "on-request"),
+                                id="sel-sandbox-approval",
+                            )
+                        yield Label(
+                            "on-request: ask when needed; untrusted: ask for untrusted commands; never: no approval prompts.",
+                            classes="hint",
+                        )
+
+                        yield Label("Commands allowed to run outside bubblewrap (Claude Code only)", classes="section-title")
+                        yield Label(
+                            "Note: these commands are NOT blocked — they bypass nested bubblewrap and run directly in the "
+                            "Podman container (useful for tools that conflict with bwrap or need localhost sidecars). "
+                            "Podman isolation, secret masks, and Squid still apply.",
+                            classes="hint",
+                        )
+                        with Horizontal(classes="switch-row"):
+                            yield Switch(
+                                value=bool(st.get("sandbox_use_default_excluded", True)),
+                                id="sw-sandbox-default-excl",
+                            )
+                            yield Label(
+                                "Bypass bubblewrap for default toolchain commands (make, pytest, npm, go, cargo, DB CLIs, ...)",
+                                classes="switch-label",
+                            )
+                        raw_sel_excl = st.get("selected_excluded_commands")
+                        sel_excl_cmds = (
+                            set(raw_sel_excl) if isinstance(raw_sel_excl, list) else set()
+                        )
+                        yield SelectionList[str](
+                            *[
+                                (f"{cmd} — {desc}", cmd, cmd in sel_excl_cmds)
+                                for cmd, desc in COMMON_EXCLUDED_COMMANDS
+                            ],
+                            id="list-sandbox-excluded",
+                        )
+                        yield Input(
+                            value=str(st.get("sandbox_excluded_commands", "")),
+                            placeholder="Additional commands to run outside bubblewrap, comma-separated (e.g. mycli *, gradle *)",
+                            id="inp-sandbox-excluded",
+                        )
+
+                        yield Label("Extra filesystem paths inside bubblewrap", classes="section-title")
+                        yield Label(
+                            "Absolute paths separated by spaces or commas (e.g. shared caches to allowWrite or sensitive paths to denyRead).",
+                            classes="hint",
+                        )
+                        yield Input(
+                            value=str(st.get("sandbox_allow_write", "")),
+                            placeholder="Extra allowWrite paths (e.g. /var/cache/pip /opt/shared)",
+                            id="inp-sandbox-allow-write",
+                        )
+                        yield Input(
+                            value=str(st.get("sandbox_deny_read", "")),
+                            placeholder="Extra denyRead paths (e.g. /etc/shadow /var/lib/custom)",
+                            id="inp-sandbox-deny-read",
+                        )
+
+                        yield Label("Network inside bubblewrap", classes="section-title")
+                        yield Label(
+                            "Only takes effect when direct internet access is enabled above. "
+                            "Always overridden (blocked) when launching with `aivory --squid`.",
+                            classes="hint",
+                        )
+                        with Horizontal(classes="switch-row"):
+                            yield Switch(
+                                value=bool(st.get("sandbox_network_access", False)),
+                                id="sw-sandbox-net",
+                            )
+                            yield Label(
+                                "Allow network access for commands running inside bubblewrap",
+                                classes="switch-label",
+                            )
+                        with Horizontal(classes="switch-row"):
+                            yield Switch(
+                                value=bool(st.get("sandbox_allow_local_binding", False)),
+                                id="sw-sandbox-local-bind",
+                            )
+                            yield Label(
+                                "Allow binding to local ports inside bubblewrap (allowLocalBinding)",
+                                classes="switch-label",
                             )
                         yield Input(
+                            value=str(st.get("sandbox_allowed_domains", "")),
+                            placeholder="Allowed domains inside bubblewrap (e.g. github.com *.npmjs.org)",
+                            id="inp-sandbox-domains",
+                        )
+
+                with TabPane("7. Secret Masks", id="tab-masks"):
+                    with VerticalScroll():
+                        raw_d = st.get("selected_mask_dirs")
+                        raw_f = st.get("selected_mask_files")
+                        raw_r = st.get("selected_readonly_paths")
+                        if isinstance(raw_d, list):
+                            sel_mask_dirs = {x.lower() for x in raw_d}
+                        elif st.get("use_default_preset", True):
+                            ex_d = {x.lower() for x in parse_csv_or_space(str(st.get("exclude_dir_names", "")))}
+                            sel_mask_dirs = {d.lower() for d in PRESET_MASK_DIRS if d.lower() not in ex_d}
+                        else:
+                            sel_mask_dirs = set()
+                        if isinstance(raw_f, list):
+                            sel_mask_files = {x.lower() for x in raw_f}
+                        elif st.get("use_default_preset", True):
+                            ex_f = {x.lower() for x in parse_csv_or_space(str(st.get("exclude_file_names", "")))}
+                            sel_mask_files = {f.lower() for f in PRESET_MASK_FILES if f.lower() not in ex_f}
+                        else:
+                            sel_mask_files = set()
+                        if isinstance(raw_r, list):
+                            sel_mask_ro = set(raw_r)
+                        elif st.get("use_default_preset", True):
+                            ex_r = set(parse_csv_or_space(str(st.get("exclude_readonly_paths", ""))))
+                            sel_mask_ro = {r for r in PRESET_READONLY_PATHS if r not in ex_r}
+                        else:
+                            sel_mask_ro = set()
+
+                        yield Label("Default secret masking presets", classes="section-title")
+                        yield Label(
+                            ".git is always masked and cannot be disabled. Masked paths appear as empty read-only files/directories.",
+                            classes="hint",
+                        )
+                        with Horizontal(classes="row"):
+                            yield Button("Select all presets", id="btn-masks-all")
+                            yield Button("Deselect all", id="btn-masks-none")
+                        yield Label("Secret directories (anywhere, case-insensitive)", classes="section-title")
+                        yield SelectionList[str](
+                            *[(d, d, d.lower() in sel_mask_dirs) for d in PRESET_MASK_DIRS],
+                            id="list-mask-dirs",
+                        )
+                        yield Label("Secret file patterns (.env, keys, certificates, dumps, credentials)", classes="section-title")
+                        yield SelectionList[str](
+                            *[(f, f, f.lower() in sel_mask_files) for f in PRESET_MASK_FILES],
+                            id="list-mask-files",
+                        )
+                        yield Label("Read-only protected agent/editor config paths (rw repos)", classes="section-title")
+                        yield SelectionList[str](
+                            *[(r, r, r in sel_mask_ro) for r in PRESET_READONLY_PATHS],
+                            id="list-mask-ro",
+                        )
+                        yield Label("Custom extra masks (space- or comma-separated)", classes="section-title")
+                        yield Input(
                             value=str(st.get("extra_dir_names", "")),
-                            placeholder="Directory extra da mascherare (es. vault certs)",
+                            placeholder="Extra directory names (e.g. vault certs)",
                             id="inp-mask-extra-dirs",
                         )
                         yield Input(
+                            value=str(st.get("extra_dirs", "")),
+                            placeholder="Extra repo-relative directory paths (e.g. config/keys)",
+                            id="inp-mask-extra-dir-paths",
+                        )
+                        yield Input(
                             value=str(st.get("extra_file_names", "")),
-                            placeholder="Pattern file extra (es. *.local.json *.secret)",
+                            placeholder="Extra file patterns (e.g. *.local.json *.secret)",
                             id="inp-mask-extra-files",
                         )
                         yield Input(
                             value=str(st.get("extra_paths", "")),
-                            placeholder="File specifici extra (relativi ai repo)",
+                            placeholder="Extra repo-relative files (e.g. src/tokens.py)",
                             id="inp-mask-extra-paths",
                         )
-                        yield Input(
-                            value=str(st.get("exclude_dir_names", "")),
-                            placeholder="Directory escluse dal preset (es. .docker)",
-                            id="inp-mask-excl-dirs",
-                        )
-                        yield Input(
-                            value=str(st.get("exclude_file_names", "")),
-                            placeholder="Pattern file esclusi dal preset (es. *.crt)",
-                            id="inp-mask-excl-files",
-                        )
-                        yield Label("Limiti risorse container (0 = disabilita limite cgroup)", classes="section-title")
-                        with Horizontal(classes="row"):
-                            yield Input(value=str(st.get("mem_limit", "4g")), placeholder="MEM (es. 4g)", id="inp-mem")
-                            yield Input(value=str(st.get("cpus", "4")), placeholder="CPUs (es. 4)", id="inp-cpus")
-                            yield Input(value=str(st.get("pids_limit", "512")), placeholder="PIDs", id="inp-pids")
-                            yield Input(value=str(st.get("tmp_size", "1g")), placeholder="TMP (es. 1g)", id="inp-tmp")
 
-                with TabPane("6. Riepilogo", id="tab-summary"):
+                with TabPane("8. Summary", id="tab-summary"):
                     with VerticalScroll():
                         yield Static("", id="summary-text")
                         yield Static("", id="summary-status")
-                        yield Button("Salva profilo (Ctrl+S)", id="btn-save", variant="success")
+                        yield Button("Save profile (Ctrl+S)", id="btn-save", variant="success")
 
             with Horizontal(id="nav-bar"):
-                yield Button("← Indietro", id="btn-prev")
-                yield Button("Avanti →", id="btn-next", variant="primary")
-                yield Button("Salva profilo", id="btn-save-bar", variant="success")
-                yield Button("Ricomincia da zero", id="btn-reset", variant="warning")
-                yield Button("Esci (salva bozza)", id="btn-cancel")
+                yield Button("← Back", id="btn-prev")
+                yield Button("Next →", id="btn-next", variant="primary")
+                yield Button("Save profile", id="btn-save-bar", variant="success")
+                yield Button("Reset to defaults", id="btn-reset", variant="warning")
+                yield Button("Quit (save draft)", id="btn-cancel")
             yield Footer()
 
         def on_mount(self) -> None:
             table = self.query_one("#repo-table", DataTable)
-            table.add_columns("Nome", "Percorso", "Modalità", "Workdir")
+            table.add_columns("Name", "Path", "Mode", "Workdir")
             self._refresh_repo_table()
             target_tab = str(self._init_state.get("active_tab", "tab-repos"))
             if target_tab in TAB_IDS:
                 self.query_one("#tabs", TabbedContent).active = target_tab
             if self._restored_draft:
                 self.query_one("#repo-msg", Static).update(
-                    "Bozza ripristinata dal salvataggio precedente (puoi ricominciare con 'Ricomincia da zero')."
+                    "Draft restored from previous session (use 'Reset to defaults' to start over)."
                 )
             self._refresh_summary()
             self._wizard_mounted = True
@@ -693,16 +1131,41 @@ def create_wizard_app(
                     if spec.supports_init_dir
                 },
                 "selected_features": list(self.query_one("#list-features", SelectionList).selected),
-                "use_default_preset": bool(self.query_one("#sw-preset", Switch).value),
+                "selected_mask_dirs": list(self.query_one("#list-mask-dirs", SelectionList).selected),
+                "selected_mask_files": list(self.query_one("#list-mask-files", SelectionList).selected),
+                "selected_readonly_paths": list(self.query_one("#list-mask-ro", SelectionList).selected),
+                "use_default_preset": bool(
+                    self.query_one("#list-mask-dirs", SelectionList).selected
+                    or self.query_one("#list-mask-files", SelectionList).selected
+                    or self.query_one("#list-mask-ro", SelectionList).selected
+                ),
                 "extra_dir_names": self.query_one("#inp-mask-extra-dirs", Input).value,
+                "extra_dirs": self.query_one("#inp-mask-extra-dir-paths", Input).value,
                 "extra_file_names": self.query_one("#inp-mask-extra-files", Input).value,
                 "extra_paths": self.query_one("#inp-mask-extra-paths", Input).value,
-                "exclude_dir_names": self.query_one("#inp-mask-excl-dirs", Input).value,
-                "exclude_file_names": self.query_one("#inp-mask-excl-files", Input).value,
                 "mem_limit": self.query_one("#inp-mem", Input).value,
                 "cpus": self.query_one("#inp-cpus", Input).value,
                 "pids_limit": self.query_one("#inp-pids", Input).value,
                 "tmp_size": self.query_one("#inp-tmp", Input).value,
+                "internet_access": self.query_one("#sw-internet-access", Switch).value,
+                "sandbox_enabled": self.query_one("#sw-sandbox-enabled", Switch).value,
+                "sandbox_auto_allow_bash": self.query_one("#sw-sandbox-auto-bash", Switch).value,
+                "sandbox_allow_unsandboxed": self.query_one("#sw-sandbox-allow-unsandboxed", Switch).value,
+                "sandbox_approval_policy": (
+                    str(self.query_one("#sel-sandbox-approval", Select).value)
+                    if self.query_one("#sel-sandbox-approval", Select).value is not None
+                    else "on-request"
+                ),
+                "sandbox_use_default_excluded": self.query_one("#sw-sandbox-default-excl", Switch).value,
+                "selected_excluded_commands": list(
+                    self.query_one("#list-sandbox-excluded", SelectionList).selected
+                ),
+                "sandbox_excluded_commands": self.query_one("#inp-sandbox-excluded", Input).value,
+                "sandbox_allow_write": self.query_one("#inp-sandbox-allow-write", Input).value,
+                "sandbox_deny_read": self.query_one("#inp-sandbox-deny-read", Input).value,
+                "sandbox_network_access": self.query_one("#sw-sandbox-net", Switch).value,
+                "sandbox_allowed_domains": self.query_one("#inp-sandbox-domains", Input).value,
+                "sandbox_allow_local_binding": self.query_one("#sw-sandbox-local-bind", Switch).value,
             }
 
         def _collect_profile(self) -> Profile:
@@ -724,7 +1187,7 @@ def create_wizard_app(
                     on_reset_draft()
                 self._repos = [dict(r) for r in fresh["repos"]]
                 self.query_one("#inp-name", Input).value = fresh["name"]
-                self.query_one("#repo-msg", Static).update("Bozza azzerata.")
+                self.query_one("#repo-msg", Static).update("Draft reset to defaults.")
                 self._refresh_repo_table()
 
                 def _reset_list(widget_id: str, selected: list[str]) -> None:
@@ -754,19 +1217,34 @@ def create_wizard_app(
                     self.query_one(f"#inp-init-{sid}", Input).value = ""
 
                 _reset_list("#list-features", fresh["selected_features"])
-                self.query_one("#sw-preset", Switch).value = True
+                _reset_list("#list-mask-dirs", fresh["selected_mask_dirs"])
+                _reset_list("#list-mask-files", fresh["selected_mask_files"])
+                _reset_list("#list-mask-ro", fresh["selected_readonly_paths"])
                 for inp_id in (
                     "#inp-mask-extra-dirs",
+                    "#inp-mask-extra-dir-paths",
                     "#inp-mask-extra-files",
                     "#inp-mask-extra-paths",
-                    "#inp-mask-excl-dirs",
-                    "#inp-mask-excl-files",
                 ):
                     self.query_one(inp_id, Input).value = ""
                 self.query_one("#inp-mem", Input).value = fresh["mem_limit"]
                 self.query_one("#inp-cpus", Input).value = fresh["cpus"]
                 self.query_one("#inp-pids", Input).value = fresh["pids_limit"]
                 self.query_one("#inp-tmp", Input).value = fresh["tmp_size"]
+
+                self.query_one("#sw-internet-access", Switch).value = fresh["internet_access"]
+                self.query_one("#sw-sandbox-enabled", Switch).value = fresh["sandbox_enabled"]
+                self.query_one("#sw-sandbox-auto-bash", Switch).value = fresh["sandbox_auto_allow_bash"]
+                self.query_one("#sw-sandbox-allow-unsandboxed", Switch).value = fresh["sandbox_allow_unsandboxed"]
+                self.query_one("#sel-sandbox-approval", Select).value = fresh["sandbox_approval_policy"]
+                self.query_one("#sw-sandbox-default-excl", Switch).value = fresh["sandbox_use_default_excluded"]
+                _reset_list("#list-sandbox-excluded", fresh["selected_excluded_commands"])
+                self.query_one("#inp-sandbox-excluded", Input).value = fresh["sandbox_excluded_commands"]
+                self.query_one("#inp-sandbox-allow-write", Input).value = fresh["sandbox_allow_write"]
+                self.query_one("#inp-sandbox-deny-read", Input).value = fresh["sandbox_deny_read"]
+                self.query_one("#sw-sandbox-net", Switch).value = fresh["sandbox_network_access"]
+                self.query_one("#inp-sandbox-domains", Input).value = fresh["sandbox_allowed_domains"]
+                self.query_one("#sw-sandbox-local-bind", Switch).value = fresh["sandbox_allow_local_binding"]
 
                 self.query_one("#tabs", TabbedContent).active = "tab-repos"
                 self._refresh_summary()
@@ -780,26 +1258,49 @@ def create_wizard_app(
             self.query_one("#svc-warn", Static).update("\n".join(port_errs))
 
             lines = [
-                f"Profilo: {p.name}",
-                f"Agenti: {', '.join(p.enabled_agents()) or 'nessuno'} (default: {p.default_agent})",
-                f"Toolchain effettive: {', '.join(p.effective_toolchains())}",
-                f"Servizi: {', '.join(p.enabled_services()) or 'nessuno'}",
-                f"Forward: {', '.join(p.effective_forwards()) or 'nessuno'}",
-                f"Repository ({len(p.repos)}):",
+                f"Profile: {p.name}",
+                f"Agents: {', '.join(p.enabled_agents()) or 'none'} (default: {p.default_agent})",
+                f"Effective toolchains: {', '.join(p.effective_toolchains())}",
+                f"Services: {', '.join(p.enabled_services()) or 'none'}",
+                f"Forwards: {', '.join(p.effective_forwards()) or 'none'}",
+                (
+                    "Network: direct internet access (use `aivory --squid` to restrict one session)"
+                    if p.network.internet_access
+                    else "Network: restricted (Squid provider allowlist)"
+                ),
+                (
+                    f"Inner sandbox (bubblewrap): enabled (approval: {p.sandbox.approval_policy}, "
+                    f"bypass: {'yes' if p.sandbox.allow_unsandboxed_commands else 'no'}, "
+                    f"bwrap bypass cmds: {len(p.sandbox.excluded_commands)} custom, "
+                    f"bwrap net: {'yes' if (p.network.internet_access and (p.sandbox.network_access or p.sandbox.allowed_domains)) else 'no'})"
+                    if p.sandbox.enabled
+                    else "Inner sandbox (bubblewrap): disabled (Podman container isolation only)"
+                ),
+                (
+                    f"Active masks: {len(p.effective_masks()['dir_names'])} dirs, "
+                    f"{len(p.effective_masks()['file_names'])} files, "
+                    f"{len(p.effective_masks()['readonly_paths'])} readonly"
+                    + (
+                        f" (+{len(p.masks.extra_dirs) + len(p.masks.extra_paths)} extra paths)"
+                        if (p.masks.extra_dirs or p.masks.extra_paths)
+                        else ""
+                    )
+                ),
+                f"Repositories ({len(p.repos)}):",
             ]
             for r in p.repos:
                 lines.append(f"  - {r.resolved_name()} [{r.mode}] {r.path}")
-            lines.append("\nComandi abilitati:")
+            lines.append("\nEnabled commands:")
             for cmd_str, desc in available_commands_for_profile(p):
                 lines.append(f"  - {cmd_str}: {desc}")
             self.query_one("#summary-text", Static).update("\n".join(lines))
 
             status = self.query_one("#summary-status", Static)
             if errs:
-                status.update("Errori da correggere:\n" + "\n".join(f"  - {e}" for e in errs))
+                status.update("Errors to fix:\n" + "\n".join(f"  - {e}" for e in errs))
                 status.set_classes("err-box")
             else:
-                status.update("Configurazione valida: pronto per salvare.")
+                status.update("Configuration is valid: ready to save.")
                 status.set_classes("ok-box")
 
         def on_tabbed_content_tab_activated(self, event: TabbedContent.TabActivated) -> None:
@@ -814,17 +1315,27 @@ def create_wizard_app(
             if self._wizard_mounted and event.input.id not in ("inp-repo-path", "inp-repo-name", "inp-repo-workdir"):
                 self._save_draft_now()
 
+        def on_switch_changed(self, event: Switch.Changed) -> None:
+            if self._wizard_mounted and not self._suppress_draft:
+                self._refresh_summary()
+                self._save_draft_now()
+
+        def on_select_changed(self, event: Select.Changed) -> None:
+            if self._wizard_mounted and not self._suppress_draft and event.select.id != "sel-repo-mode":
+                self._refresh_summary()
+                self._save_draft_now()
+
         def on_button_pressed(self, event: Button.Pressed) -> None:
             bid = event.button.id
             if bid == "btn-repo-add":
                 raw_path = self.query_one("#inp-repo-path", Input).value.strip()
                 msg = self.query_one("#repo-msg", Static)
                 if not raw_path:
-                    msg.update("Inserisci il percorso del repository.")
+                    msg.update("Please enter the repository path.")
                     return
                 resolved = Path(raw_path).expanduser()
                 if not resolved.is_dir():
-                    msg.update(f"Attenzione: la directory '{resolved}' non esiste ancora.")
+                    msg.update(f"Warning: directory '{resolved}' does not exist yet.")
                 else:
                     msg.update("")
                 name = self.query_one("#inp-repo-name", Input).value.strip()
@@ -859,6 +1370,20 @@ def create_wizard_app(
                     self._refresh_repo_table()
                     self._refresh_summary()
                     self._save_draft_now()
+            elif bid == "btn-masks-all":
+                for wid in ("#list-mask-dirs", "#list-mask-files", "#list-mask-ro"):
+                    w = self.query_one(wid, SelectionList)
+                    for opt in w.options:
+                        w.select(opt.value)
+                self._refresh_summary()
+                self._save_draft_now()
+            elif bid == "btn-masks-none":
+                for wid in ("#list-mask-dirs", "#list-mask-files", "#list-mask-ro"):
+                    w = self.query_one(wid, SelectionList)
+                    for opt in w.options:
+                        w.deselect(opt.value)
+                self._refresh_summary()
+                self._save_draft_now()
             elif bid == "btn-suggest-clients":
                 svcs = list(self.query_one("#list-services", SelectionList).selected)
                 tc_list = self.query_one("#list-toolchains", SelectionList)

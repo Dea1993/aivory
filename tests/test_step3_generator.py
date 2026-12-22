@@ -22,9 +22,11 @@ from aivory.schema import (
     AgentConfig,
     FeaturesConfig,
     MaskConfig,
+    NetworkConfig,
     Profile,
     RepoConfig,
     ResourcesConfig,
+    SandboxConfig,
     ServiceConfig,
     ToolchainConfig,
     default_profile,
@@ -313,6 +315,164 @@ class TestGenerator(unittest.TestCase):
                 f"{schema.resolve()}:/aivory-initdb/schema.sql:ro",
                 c2["services"]["postgres"]["volumes"],
             )
+
+    def test_open_network_custom_sandbox_and_squid_override(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "app"
+            repo.mkdir()
+            state = root / "state"
+
+            profile = default_profile("opennet", repos=[RepoConfig(path=str(repo), name="app", mode="rw")])
+            profile.agents["codex"] = AgentConfig(enabled=True)
+            profile.agents["agy"] = AgentConfig(enabled=True)
+            profile.network = NetworkConfig(internet_access=True)
+            profile.sandbox = SandboxConfig(
+                enabled=True,
+                auto_allow_bash=False,
+                allow_unsandboxed_commands=False,
+                approval_policy="untrusted",
+                use_default_excluded_commands=False,
+                excluded_commands=["uv *", "docker *"],
+                allow_write=["/var/cache/pip"],
+                deny_read=["/etc/shadow"],
+                network_access=True,
+                allowed_domains=["github.com", "*.npmjs.org"],
+                allow_local_binding=True,
+            )
+
+            art = generate_all(profile, state)
+            compose = yaml.safe_load(art.compose_path.read_text(encoding="utf-8"))
+            c_svc = compose["services"]["claude"]
+            self.assertIn("egress", c_svc["networks"])
+            self.assertNotIn("net_claude", c_svc["networks"])
+            self.assertNotIn("HTTPS_PROXY", c_svc["environment"])
+            self.assertNotIn("HTTP_PROXY", c_svc["environment"])
+            self.assertEqual(c_svc["environment"]["AIVORY_INTERNET_ACCESS"], "1")
+            self.assertEqual(c_svc["environment"]["AIVORY_INNER_SANDBOX"], "1")
+            self.assertEqual(c_svc["environment"]["AIVORY_SANDBOX_NETWORK"], "1")
+
+            # Claude settings
+            cs = json.loads((art.generated_dir / "claude" / "settings.json").read_text(encoding="utf-8"))
+            self.assertNotIn("WebFetch", cs["permissions"]["deny"])
+            self.assertNotIn("WebSearch", cs["permissions"]["deny"])
+            self.assertFalse(cs["sandbox"]["autoAllowBashIfSandboxed"])
+            self.assertFalse(cs["sandbox"]["allowUnsandboxedCommands"])
+            self.assertEqual(cs["sandbox"]["excludedCommands"], ["uv *", "docker *"])
+            self.assertIn("/var/cache/pip", cs["sandbox"]["filesystem"]["allowWrite"])
+            self.assertIn("/etc/shadow", cs["sandbox"]["filesystem"]["denyRead"])
+            self.assertEqual(cs["sandbox"]["network"]["allowedDomains"], ["github.com", "*.npmjs.org"])
+            self.assertTrue(cs["sandbox"]["network"]["strictAllowlist"])
+            self.assertTrue(cs["sandbox"]["network"]["allowLocalBinding"])
+
+            # Codex config & requirements
+            codex_cfg = tomllib.loads((art.generated_dir / "codex" / "config.toml").read_text(encoding="utf-8"))
+            self.assertEqual(codex_cfg["approval_policy"], "untrusted")
+            self.assertEqual(codex_cfg["default_permissions"], "aivory")
+            self.assertEqual(codex_cfg["web_search"], "live")
+            self.assertEqual(codex_cfg["permissions"]["aivory"]["filesystem"]["/var/cache/pip"], "write")
+            self.assertEqual(codex_cfg["permissions"]["aivory"]["filesystem"]["/etc/shadow"], "deny")
+            self.assertEqual(codex_cfg["permissions"]["aivory"]["filesystem"]["/home/agent/.codex/auth.json"], "deny")
+            self.assertTrue(codex_cfg["permissions"]["aivory"]["network"]["enabled"])
+            self.assertEqual(
+                codex_cfg["permissions"]["aivory"]["network"]["domains"],
+                {"github.com": "allow", "*.npmjs.org": "allow"},
+            )
+            codex_req = tomllib.loads((art.generated_dir / "codex" / "requirements.toml").read_text(encoding="utf-8"))
+            self.assertIn("untrusted", codex_req["allowed_approval_policies"])
+            self.assertEqual(codex_req["allowed_sandbox_modes"], ["read-only", "workspace-write"])
+
+            # Agy settings & guard
+            agy_s = json.loads((art.generated_dir / "agy" / "settings.json").read_text(encoding="utf-8"))
+            self.assertTrue(agy_s["enableTerminalSandbox"])
+            self.assertEqual(agy_s["toolPermission"], "ask")
+            self.assertIn("write_file(/var/cache/pip)", agy_s["permissions"]["allow"])
+            self.assertIn("read_file(/etc/shadow)", agy_s["permissions"]["deny"])
+            a_guard = art.generated_dir / "agy" / "guard.py"
+            self.assertEqual(_run_guard(a_guard, {"toolCall": {"name": "search_web", "args": {}}})["decision"], "allow")
+            self.assertEqual(
+                _run_guard(a_guard, {"toolCall": {"name": "run_command", "args": {"CommandLine": "ls", "BypassSandbox": True}}})["decision"],
+                "deny",
+            )
+            self.assertEqual(
+                _run_guard(a_guard, {"toolCall": {"name": "write_file", "args": {"Path": "/var/cache/pip/x"}}})["decision"],
+                "allow",
+            )
+            self.assertEqual(
+                _run_guard(a_guard, {"toolCall": {"name": "read_file", "args": {"Path": "/etc/shadow"}}})["decision"],
+                "deny",
+            )
+
+            # AGENTS.md reflects open network
+            agents_md = render_agents_md(profile)
+            self.assertIn("Direct internet access is enabled", agents_md)
+            self.assertIn("aivory --squid", agents_md)
+
+            # Squid override artifact does not clobber compose.yml / generated/
+            squid_art = generate_all(
+                profile.with_squid_override(),
+                state,
+                compose_filename="compose.squid.yml",
+                generated_subdir="generated-squid",
+            )
+            self.assertEqual(squid_art.compose_path.name, "compose.squid.yml")
+            self.assertTrue(art.compose_path.is_file())
+            self.assertTrue((state / "generated" / "claude" / "settings.json").is_file())
+            sq_compose = yaml.safe_load(squid_art.compose_path.read_text(encoding="utf-8"))
+            self.assertIn("net_claude", sq_compose["services"]["claude"]["networks"])
+            self.assertEqual(sq_compose["services"]["claude"]["environment"]["HTTPS_PROXY"], "http://proxy:3128")
+            self.assertEqual(sq_compose["services"]["claude"]["environment"]["AIVORY_INTERNET_ACCESS"], "0")
+            self.assertEqual(sq_compose["services"]["claude"]["environment"]["AIVORY_SANDBOX_NETWORK"], "0")
+            sq_cs = json.loads((squid_art.generated_dir / "claude" / "settings.json").read_text(encoding="utf-8"))
+            self.assertIn("WebFetch", sq_cs["permissions"]["deny"])
+            self.assertEqual(sq_cs["sandbox"]["network"]["allowedDomains"], [])
+            if shutil.which("podman-compose"):
+                generate_masks(profile, state)
+                for cf in ("compose.yml", "compose.squid.yml"):
+                    proc = subprocess.run(
+                        ["podman-compose", "--dry-run", "-f", cf, "-f", "compose.masks.yml", "config"],
+                        cwd=state,
+                        text=True,
+                        capture_output=True,
+                        check=False,
+                    )
+                    self.assertEqual(proc.returncode, 0, f"{cf}: {proc.stderr}")
+
+    def test_disabled_inner_sandbox(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "app"
+            repo.mkdir()
+            state = root / "state"
+
+            profile = default_profile("nosbx", repos=[RepoConfig(path=str(repo), name="app")])
+            profile.agents["codex"] = AgentConfig(enabled=True)
+            profile.agents["agy"] = AgentConfig(enabled=True)
+            profile.sandbox = SandboxConfig(enabled=False)
+
+            art = generate_all(profile, state)
+            compose = yaml.safe_load(art.compose_path.read_text(encoding="utf-8"))
+            self.assertEqual(compose["services"]["claude"]["environment"]["AIVORY_INNER_SANDBOX"], "0")
+
+            cs = json.loads((art.generated_dir / "claude" / "settings.json").read_text(encoding="utf-8"))
+            self.assertFalse(cs["sandbox"]["enabled"])
+            self.assertFalse(cs["sandbox"]["failIfUnavailable"])
+
+            codex_cfg = tomllib.loads((art.generated_dir / "codex" / "config.toml").read_text(encoding="utf-8"))
+            self.assertEqual(codex_cfg["sandbox_mode"], "danger-full-access")
+            self.assertNotIn("default_permissions", codex_cfg)
+            codex_req = tomllib.loads((art.generated_dir / "codex" / "requirements.toml").read_text(encoding="utf-8"))
+            self.assertIn("danger-full-access", codex_req["allowed_sandbox_modes"])
+
+            agy_s = json.loads((art.generated_dir / "agy" / "settings.json").read_text(encoding="utf-8"))
+            self.assertFalse(agy_s["enableTerminalSandbox"])
+            self.assertEqual(agy_s["toolPermission"], "proceed-auto")
+            a_guard = art.generated_dir / "agy" / "guard.py"
+            self.assertEqual(
+                _run_guard(a_guard, {"toolCall": {"name": "run_command", "args": {"CommandLine": "ls", "BypassSandbox": True}}})["decision"],
+                "allow",
+            )
+            self.assertIn("inner bubblewrap sandbox is disabled", render_agents_md(profile).lower())
 
 
 if __name__ == "__main__":

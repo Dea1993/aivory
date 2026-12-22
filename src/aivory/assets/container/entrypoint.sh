@@ -74,13 +74,115 @@ if [ -f "$GEN/AGENTS.md" ]; then
 fi
 
 if [ -f "$GEN/codex/config.toml" ]; then
-  {
-    if [ "$agent" = codex ]; then
-      [ -z "${MODEL:-}" ]  || printf 'model = "%s"\n' "$MODEL"
-      [ -z "${EFFORT:-}" ] || printf 'model_reasoning_effort = "%s"\n' "$EFFORT"
-    fi
-    cat "$GEN/codex/config.toml"
-  } > "$HOME/.codex/config.toml"
+  if [ "$agent" = codex ]; then
+    python3 - "$GEN/codex/config.toml" "$HOME/.codex/config.toml" "$HOME/.aivory" <<'PYEOF'
+import json, os, pathlib, sys, tomllib
+
+gen_path = pathlib.Path(sys.argv[1])
+cfg_path = pathlib.Path(sys.argv[2])
+aivory_dir = pathlib.Path(sys.argv[3])
+last_model_path = aivory_dir / "last-profile-model"
+last_effort_path = aivory_dir / "last-profile-effort"
+
+env_model = os.environ.get("MODEL", "").strip()
+env_effort = os.environ.get("EFFORT", "").strip()
+
+saved_model = ""
+saved_effort = ""
+if cfg_path.is_file():
+    try:
+        parsed = tomllib.loads(cfg_path.read_text(encoding="utf-8"))
+        if isinstance(parsed.get("model"), str):
+            saved_model = parsed["model"].strip()
+        if isinstance(parsed.get("model_reasoning_effort"), str):
+            saved_effort = parsed["model_reasoning_effort"].strip()
+    except Exception:
+        pass
+
+def resolve(env_val: str, saved_val: str, stamp_path: pathlib.Path) -> str:
+    has_last = stamp_path.exists()
+    last_val = stamp_path.read_text(encoding="utf-8").strip() if has_last else None
+    changed = has_last and (env_val != last_val)
+    if changed:
+        return env_val
+    return saved_val or env_val
+
+eff_model = resolve(env_model, saved_model, last_model_path)
+eff_effort = resolve(env_effort, saved_effort, last_effort_path)
+
+header = []
+if eff_model:
+    header.append(f"model = {json.dumps(eff_model)}")
+if eff_effort:
+    header.append(f"model_reasoning_effort = {json.dumps(eff_effort)}")
+body = gen_path.read_text(encoding="utf-8")
+out = ("\n".join(header) + "\n" + body) if header else body
+cfg_path.write_text(out, encoding="utf-8")
+
+for p, val in ((last_model_path, env_model), (last_effort_path, env_effort)):
+    p.write_text(val, encoding="utf-8")
+    os.chmod(p, 0o600)
+PYEOF
+  else
+    cp "$GEN/codex/config.toml" "$HOME/.codex/config.toml"
+  fi
+fi
+
+if [ "$agent" = claude ]; then
+  python3 - "$HOME/.claude/settings.json" "$HOME/.aivory" <<'PYEOF'
+import json, os, pathlib, sys
+
+cfg_path = pathlib.Path(sys.argv[1])
+aivory_dir = pathlib.Path(sys.argv[2])
+last_model_path = aivory_dir / "last-profile-model"
+last_effort_path = aivory_dir / "last-profile-effort"
+
+env_model = os.environ.get("MODEL", "").strip()
+env_effort = os.environ.get("EFFORT", "").strip()
+
+data = {}
+existed = cfg_path.is_file()
+if existed:
+    try:
+        loaded = json.loads(cfg_path.read_text(encoding="utf-8"))
+        if isinstance(loaded, dict):
+            data = loaded
+    except Exception:
+        data = {}
+
+def resolve_key(key: str, env_val: str, stamp_path: pathlib.Path) -> bool:
+    has_last = stamp_path.exists()
+    last_val = stamp_path.read_text(encoding="utf-8").strip() if has_last else None
+    changed = has_last and (env_val != last_val)
+    raw_saved = data.get(key)
+    saved_val = raw_saved.strip() if isinstance(raw_saved, str) else ""
+    if changed:
+        eff_val = env_val
+    else:
+        eff_val = saved_val or env_val
+    if eff_val:
+        if data.get(key) != eff_val:
+            data[key] = eff_val
+            return True
+        return False
+    if changed and key in data:
+        del data[key]
+        return True
+    return False
+
+dirty = False
+dirty |= resolve_key("model", env_model, last_model_path)
+dirty |= resolve_key("effortLevel", env_effort, last_effort_path)
+
+if dirty:
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    cfg_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    os.chmod(cfg_path, 0o600)
+
+for p, val in ((last_model_path, env_model), (last_effort_path, env_effort)):
+    p.write_text(val, encoding="utf-8")
+    os.chmod(p, 0o600)
+PYEOF
 fi
 
 if [ -f "$GEN/agy/mcp_config.json" ]; then
@@ -104,12 +206,68 @@ if [ "$agent" = agy ] && [ -s "$gemini_key_file" ]; then
 fi
 write_agy_settings() {
   [ -f "$GEN/agy/settings.json" ] || return 0
-  if [ -n "${GEMINI_API_KEY:-}" ]; then
-    jq '. + {modelProvider: "gemini"}' "$GEN/agy/settings.json" > "$HOME/.aivory/agy-settings.json"
-  else
-    cp "$GEN/agy/settings.json" "$HOME/.aivory/agy-settings.json"
-  fi
-  install -m 0644 "$HOME/.aivory/agy-settings.json" "$HOME/.gemini/antigravity-cli/settings.json"
+  python3 - "$GEN/agy/settings.json" "$HOME/.aivory/agy-settings.json" "$HOME/.gemini/antigravity-cli/settings.json" "$HOME/.aivory" <<'PYEOF'
+import json, os, pathlib, sys
+
+gen_path = pathlib.Path(sys.argv[1])
+aivory_cfg = pathlib.Path(sys.argv[2])
+cli_cfg = pathlib.Path(sys.argv[3])
+aivory_dir = pathlib.Path(sys.argv[4])
+last_model_path = aivory_dir / "last-profile-model"
+last_effort_path = aivory_dir / "last-profile-effort"
+
+env_model = os.environ.get("MODEL", "").strip()
+env_effort = os.environ.get("EFFORT", "").strip()
+
+candidates = []
+for idx, path in enumerate((aivory_cfg, cli_cfg)):
+    if not path.is_file():
+        continue
+    try:
+        loaded = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(loaded, dict):
+            candidates.append((path.stat().st_mtime_ns, idx, loaded))
+    except Exception:
+        continue
+candidates.sort(key=lambda item: (item[0], item[1]))
+
+merged = {}
+for _, _, d in candidates:
+    merged.update(d)
+
+for protected in ("enableTerminalSandbox", "toolPermission", "permissions", "modelProvider"):
+    merged.pop(protected, None)
+
+def resolve_key(key: str, env_val: str, stamp_path: pathlib.Path) -> None:
+    has_last = stamp_path.exists()
+    last_val = stamp_path.read_text(encoding="utf-8").strip() if has_last else None
+    changed = has_last and (env_val != last_val)
+    raw_saved = merged.get(key)
+    saved_val = raw_saved.strip() if isinstance(raw_saved, str) else ""
+    eff_val = env_val if changed else (saved_val or env_val)
+    if eff_val:
+        merged[key] = eff_val
+    elif changed:
+        merged.pop(key, None)
+
+resolve_key("model", env_model, last_model_path)
+resolve_key("effort", env_effort, last_effort_path)
+
+gen_data = json.loads(gen_path.read_text(encoding="utf-8"))
+merged.update(gen_data)
+if os.environ.get("GEMINI_API_KEY"):
+    merged["modelProvider"] = "gemini"
+
+rendered = json.dumps(merged, indent=2) + "\n"
+for target in (aivory_cfg, cli_cfg):
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(rendered, encoding="utf-8")
+    os.chmod(target, 0o644)
+
+for p, val in ((last_model_path, env_model), (last_effort_path, env_effort)):
+    p.write_text(val, encoding="utf-8")
+    os.chmod(p, 0o600)
+PYEOF
 }
 [ "$agent" != agy ] || write_agy_settings
 
@@ -249,13 +407,11 @@ agent_cmd() {
     codex)
       cmd=(codex) ;;
     claude)
-      cmd=(claude)
-      [ -z "${MODEL:-}" ]  || cmd+=(--model "$MODEL")
-      [ -z "${EFFORT:-}" ] || cmd+=(--effort "$EFFORT") ;;
+      cmd=(claude) ;;
     agy)
-      cmd=(agy --sandbox --settings "$HOME/.aivory/agy-settings.json")
-      [ -z "${MODEL:-}" ]  || cmd+=(--model "$MODEL")
-      [ -z "${EFFORT:-}" ] || cmd+=(--effort "$EFFORT") ;;
+      cmd=(agy)
+      [ "${AIVORY_INNER_SANDBOX:-1}" = "1" ] && cmd+=(--sandbox)
+      cmd+=(--settings "$HOME/.aivory/agy-settings.json") ;;
     *)
       say "ERROR: unknown agent '$agent' (claude | codex | agy)"
       exit 1 ;;

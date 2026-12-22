@@ -410,6 +410,7 @@ def render_compose(
     *,
     assets_dir: Path = ASSETS_DIR,
     agents_stamp: str = "0",
+    generated_subdir: str = "generated",
 ) -> str:
     profile.check()
     enabled_agents = profile.enabled_agents()
@@ -417,7 +418,11 @@ def render_compose(
     forwards = profile.effective_forwards()
     image = profile.effective_image()
     state_str = str(state_dir)
+    gen_dir_str = f"{state_str}/{generated_subdir}"
     assets_str = str(assets_dir)
+    internet = profile.network.internet_access
+    inner_sandbox = profile.sandbox.enabled
+    sandbox_net = internet and (profile.sandbox.network_access or bool(profile.sandbox.allowed_domains))
 
     if len(profile.repos) == 1:
         r0 = profile.repos[0]
@@ -507,12 +512,20 @@ def render_compose(
             f"      AGENT: {_yq(agent_id)}",
             f"      MODEL: {_yq(acfg.model)}",
             f"      EFFORT: {_yq(acfg.effort)}",
-            "      HTTPS_PROXY: http://proxy:3128",
-            "      HTTP_PROXY: http://proxy:3128",
-            "      https_proxy: http://proxy:3128",
-            "      http_proxy: http://proxy:3128",
-            f"      NO_PROXY: {_yq(no_proxy)}",
-            f"      no_proxy: {_yq(no_proxy)}",
+        ])
+        if not internet:
+            lines.extend([
+                "      HTTPS_PROXY: http://proxy:3128",
+                "      HTTP_PROXY: http://proxy:3128",
+                "      https_proxy: http://proxy:3128",
+                "      http_proxy: http://proxy:3128",
+                f"      NO_PROXY: {_yq(no_proxy)}",
+                f"      no_proxy: {_yq(no_proxy)}",
+            ])
+        lines.extend([
+            f"      AIVORY_INTERNET_ACCESS: {_yq('1' if internet else '0')}",
+            f"      AIVORY_INNER_SANDBOX: {_yq('1' if inner_sandbox else '0')}",
+            f"      AIVORY_SANDBOX_NETWORK: {_yq('1' if sandbox_net else '0')}",
             f"      AIVORY_REPOS: {_yq(repos_env)}",
             f"      AIVORY_SESSION_GIT: {_yq('1' if profile.features.session_git else '0')}",
             f"      SESSION_GIT_MAX_FILE_MB: {_yq(str(profile.features.session_git_max_file_mb))}",
@@ -538,19 +551,19 @@ def render_compose(
 
         lines.extend([
             f"      - {_yq(f'{assets_str}:/opt/aivory:ro')}",
-            f"      - {_yq(f'{state_str}/generated:/etc/aivory/generated:ro')}",
+            f"      - {_yq(f'{gen_dir_str}:/etc/aivory/generated:ro')}",
             f"      - {_yq(f'{state_str}/masks.list:/etc/aivory/masks.list:ro')}",
         ])
         if "claude" in enabled_agents:
             lines.append(
-                f"      - {_yq(f'{state_str}/generated/claude/settings.json:/etc/claude-code/managed-settings.json:ro')}"
+                f"      - {_yq(f'{gen_dir_str}/claude/settings.json:/etc/claude-code/managed-settings.json:ro')}"
             )
             lines.append(
-                f"      - {_yq(f'{state_str}/generated/claude/managed-mcp.json:/etc/claude-code/managed-mcp.json:ro')}"
+                f"      - {_yq(f'{gen_dir_str}/claude/managed-mcp.json:/etc/claude-code/managed-mcp.json:ro')}"
             )
         if "codex" in enabled_agents:
             lines.append(
-                f"      - {_yq(f'{assets_str}/policies/codex_requirements.toml:/etc/codex/requirements.toml:ro')}"
+                f"      - {_yq(f'{gen_dir_str}/codex/requirements.toml:/etc/codex/requirements.toml:ro')}"
             )
         if profile.features.service_logs:
             lines.append(f"      - {_yq(f'{state_str}/logs:/var/log/aivory')}")
@@ -571,7 +584,7 @@ def render_compose(
                 lines.append(f"      - {_yq(f'{state_str}/memory/agy/brain:/home/agent/.gemini/antigravity-cli/brain')}")
 
         lines.append("    networks:")
-        lines.append(f"      - net_{agent_id}")
+        lines.append("      - egress" if internet else f"      - net_{agent_id}")
         if enabled_services:
             lines.append("      - net_svc")
         lines.append("")
@@ -698,29 +711,32 @@ def render_compose(
 # --- Agent policies & guards --------------------------------------------------
 
 def _excluded_commands(profile: Profile) -> list[str]:
-    cmds = ["make", "make *"]
-    tcs = set(profile.effective_toolchains())
-    svcs = set(profile.enabled_services())
-    if "python" in tcs:
-        cmds.extend(["python *", "python3 *", "pytest *", "ruff *"])
-    if "node" in tcs:
-        cmds.extend(["node *", "npm *", "npx *"])
-    if "go" in tcs:
-        cmds.extend(["go *"])
-    if "rust" in tcs:
-        cmds.extend(["cargo *"])
-    if "php" in tcs:
-        cmds.extend(["php *", "composer *"])
-    if "java" in tcs:
-        cmds.extend(["java *", "mvn *"])
-    if "postgres" in svcs or "pg-client" in tcs:
-        cmds.extend(["psql *"])
-    if "mariadb" in svcs or "mysql" in svcs or "mariadb-client" in tcs:
-        cmds.extend(["mariadb *", "mysql *"])
-    if "redis" in svcs or "valkey" in svcs or "redis-tools" in tcs:
-        cmds.extend(["redis-cli *", "valkey-cli *"])
-    if "mongodb" in svcs:
-        cmds.extend(["mongosh *"])
+    cmds: list[str] = []
+    if profile.sandbox.use_default_excluded_commands:
+        cmds.extend(["make", "make *"])
+        tcs = set(profile.effective_toolchains())
+        svcs = set(profile.enabled_services())
+        if "python" in tcs:
+            cmds.extend(["python *", "python3 *", "pytest *", "ruff *"])
+        if "node" in tcs:
+            cmds.extend(["node *", "npm *", "npx *"])
+        if "go" in tcs:
+            cmds.extend(["go *"])
+        if "rust" in tcs:
+            cmds.extend(["cargo *"])
+        if "php" in tcs:
+            cmds.extend(["php *", "composer *"])
+        if "java" in tcs:
+            cmds.extend(["java *", "mvn *"])
+        if "postgres" in svcs or "pg-client" in tcs:
+            cmds.extend(["psql *"])
+        if "mariadb" in svcs or "mysql" in svcs or "mariadb-client" in tcs:
+            cmds.extend(["mariadb *", "mysql *"])
+        if "redis" in svcs or "valkey" in svcs or "redis-tools" in tcs:
+            cmds.extend(["redis-cli *", "valkey-cli *"])
+        if "mongodb" in svcs:
+            cmds.extend(["mongosh *"])
+    cmds.extend(profile.sandbox.excluded_commands)
     return _dedupe(cmds)
 
 
@@ -751,10 +767,12 @@ def render_claude_settings(profile: Profile) -> str:
         ])
     if profile.features.browser_live:
         allow_rules.append("mcp__playwright__*")
+    allow_write = _dedupe([*allow_write, *profile.sandbox.allow_write])
 
-    deny_rules = [
-        "WebFetch",
-        "WebSearch",
+    deny_rules: list[str] = []
+    if not profile.network.internet_access:
+        deny_rules.extend(["WebFetch", "WebSearch"])
+    deny_rules.extend([
         "mcp__playwright__browser_run_code_unsafe",
         "Read(//**/.env)",
         "Read(//**/.env.*)",
@@ -787,7 +805,39 @@ def render_claude_settings(profile: Profile) -> str:
         "Edit(//**/.mcp.json)",
         "Edit(//opt/aivory/**)",
         "Edit(//etc/**)",
-    ]
+    ])
+
+    deny_read = _dedupe([
+        "/home/agent/.aivory",
+        "/home/agent/.claude/.credentials.json",
+        "/home/agent/.codex/auth.json",
+        "/home/agent/.gemini/antigravity-cli/jetski_state.pbtxt",
+        *profile.sandbox.deny_read,
+    ])
+
+    if profile.network.internet_access:
+        if profile.sandbox.allowed_domains:
+            sandbox_network: dict = {
+                "allowedDomains": list(profile.sandbox.allowed_domains),
+                "strictAllowlist": True,
+            }
+        elif profile.sandbox.network_access:
+            sandbox_network = {
+                "allowedDomains": ["*"],
+                "strictAllowlist": False,
+            }
+        else:
+            sandbox_network = {
+                "allowedDomains": [],
+                "strictAllowlist": True,
+            }
+    else:
+        sandbox_network = {
+            "allowedDomains": [],
+            "strictAllowlist": True,
+        }
+    if profile.sandbox.allow_local_binding:
+        sandbox_network["allowLocalBinding"] = True
 
     data: dict = {
         "permissions": {
@@ -803,23 +853,15 @@ def render_claude_settings(profile: Profile) -> str:
         "allowedMcpServers": [],
         "enableAllProjectMcpServers": False,
         "sandbox": {
-            "enabled": True,
-            "failIfUnavailable": True,
-            "autoAllowBashIfSandboxed": True,
-            "allowUnsandboxedCommands": True,
+            "enabled": profile.sandbox.enabled,
+            "failIfUnavailable": profile.sandbox.enabled,
+            "autoAllowBashIfSandboxed": profile.sandbox.auto_allow_bash,
+            "allowUnsandboxedCommands": profile.sandbox.allow_unsandboxed_commands,
             "excludedCommands": _excluded_commands(profile),
-            "network": {
-                "allowedDomains": [],
-                "strictAllowlist": True,
-            },
+            "network": sandbox_network,
             "filesystem": {
                 "allowWrite": allow_write,
-                "denyRead": [
-                    "/home/agent/.aivory",
-                    "/home/agent/.claude/.credentials.json",
-                    "/home/agent/.codex/auth.json",
-                    "/home/agent/.gemini/antigravity-cli/jetski_state.pbtxt",
-                ],
+                "denyRead": deny_read,
             },
             "credentials": {
                 "envVars": [
@@ -972,12 +1014,35 @@ if __name__ == "__main__":
 '''
 
 
+def render_codex_requirements(profile: Profile) -> str:
+    allowed_policies = _dedupe([profile.sandbox.approval_policy, "on-request"])
+    allowed_modes = (
+        ["read-only", "workspace-write"]
+        if profile.sandbox.enabled
+        else ["read-only", "workspace-write", "danger-full-access"]
+    )
+    policies_toml = ", ".join(json.dumps(p) for p in allowed_policies)
+    modes_toml = ", ".join(json.dumps(m) for m in allowed_modes)
+    return "\n".join([
+        f"# GENERATED by aivory for profile '{profile.name}' - do not edit.",
+        "# Limits that neither the agent nor a command-line flag can lift.",
+        f"allowed_approval_policies = [{policies_toml}]",
+        f"allowed_sandbox_modes = [{modes_toml}]",
+        "",
+    ])
+
+
 def render_codex_config(profile: Profile) -> str:
+    web_search = "live" if profile.network.internet_access else "disabled"
     lines: list[str] = [
         f"# GENERATED by aivory for profile '{profile.name}' - do not edit.",
-        'approval_policy = "on-request"',
-        'default_permissions = "aivory"',
-        'web_search = "disabled"',
+        f"approval_policy = {json.dumps(profile.sandbox.approval_policy)}",
+        (
+            'default_permissions = "aivory"'
+            if profile.sandbox.enabled
+            else 'sandbox_mode = "danger-full-access"'
+        ),
+        f"web_search = {json.dumps(web_search)}",
         "check_for_update_on_startup = false",
         "",
         "[analytics]",
@@ -1007,16 +1072,43 @@ def render_codex_config(profile: Profile) -> str:
         perm = "write" if repo.mode == "rw" else "read"
         lines.append(f"{json.dumps(rpath)} = {json.dumps(perm)}")
 
-    lines.extend([
-        '"/home/agent/.codex/auth.json" = "deny"',
-        '"/home/agent/.aivory" = "deny"',
-        '"/opt/aivory" = "read"',
-    ])
+    mandatory_denies = {"/home/agent/.codex/auth.json", "/home/agent/.aivory"}
+    for extra_w in _dedupe(profile.sandbox.allow_write):
+        if extra_w not in mandatory_denies:
+            lines.append(f"{json.dumps(extra_w)} = \"write\"")
+
+    lines.append('"/opt/aivory" = "read"')
     if profile.features.service_logs:
         lines.append('"/var/log/aivory" = "write"')
     if profile.features.persistent_memory:
         lines.append('"/home/agent/.codex/memories" = "write"')
         lines.append('"/home/agent/.codex/memories_v2" = "write"')
+
+    for extra_d in _dedupe(profile.sandbox.deny_read):
+        if extra_d not in mandatory_denies:
+            lines.append(f"{json.dumps(extra_d)} = \"deny\"")
+
+    # Mandatory credential denies emitted last so custom rules cannot override them.
+    lines.extend([
+        '"/home/agent/.codex/auth.json" = "deny"',
+        '"/home/agent/.aivory" = "deny"',
+    ])
+
+    if (
+        profile.sandbox.enabled
+        and profile.network.internet_access
+        and (profile.sandbox.network_access or profile.sandbox.allowed_domains)
+    ):
+        lines.extend([
+            "",
+            "[permissions.aivory.network]",
+            "enabled = true",
+            "",
+            "[permissions.aivory.network.domains]",
+        ])
+        domains = _dedupe(profile.sandbox.allowed_domains) or ["*"]
+        for dom in domains:
+            lines.append(f'{json.dumps(dom)} = "allow"')
 
     lines.extend([
         "",
@@ -1085,6 +1177,9 @@ def render_agy_settings(profile: Profile) -> str:
             allow.append(f"write_file({mp})")
     if profile.features.browser_live:
         allow.append("mcp(playwright/*)")
+    for extra_w in _dedupe(profile.sandbox.allow_write):
+        allow.append(f"read_file({extra_w})")
+        allow.append(f"write_file({extra_w})")
 
     deny = [
         "mcp(playwright/browser_run_code_unsafe)",
@@ -1105,13 +1200,20 @@ def render_agy_settings(profile: Profile) -> str:
         "write_file(/opt/aivory)",
         "write_file(/etc)",
     ]
+    for extra_d in _dedupe(profile.sandbox.deny_read):
+        deny.append(f"read_file({extra_d})")
+
+    if profile.sandbox.enabled:
+        tool_permission = "proceed-in-sandbox" if profile.sandbox.auto_allow_bash else "ask"
+    else:
+        tool_permission = "proceed-auto" if profile.sandbox.auto_allow_bash else "ask"
 
     data = {
-        "enableTerminalSandbox": True,
-        "toolPermission": "proceed-in-sandbox",
+        "enableTerminalSandbox": profile.sandbox.enabled,
+        "toolPermission": tool_permission,
         "permissions": {
-            "allow": allow,
-            "deny": deny,
+            "allow": _dedupe(allow),
+            "deny": _dedupe(deny),
         },
     }
     return json.dumps(data, indent=2) + "\n"
@@ -1164,6 +1266,8 @@ def render_agy_guard(profile: Profile) -> str:
         else ()
     )
     extra_dirs, extra_files = _extra_mask_lists(profile)
+    extra_write_paths = tuple(_dedupe(profile.sandbox.allow_write))
+    extra_deny_read_paths = tuple(_dedupe(profile.sandbox.deny_read))
 
     return f'''#!/usr/bin/env python3
 """GENERATED by aivory - PreToolUse hook for Antigravity CLI (`agy`)."""
@@ -1220,9 +1324,14 @@ PATH_KEYS = ("Path", "TargetFile", "TargetDirectory", "SearchPath", "DirectoryPa
 WRITABLE_REPO_PATHS = {rw_roots!r}
 READABLE_REPO_PATHS = {all_roots!r}
 WRITABLE_MEMORY_PATHS = {mem_paths!r}
+EXTRA_WRITE_PATHS = {extra_write_paths!r}
+EXTRA_DENY_READ_PATHS = {extra_deny_read_paths!r}
 EXTRA_DIR_NAMES = {extra_dirs!r}
 EXTRA_FILE_NAMES = {extra_files!r}
 BROWSER_ENABLED = {profile.features.browser_live!r}
+INTERNET_ACCESS = {profile.network.internet_access!r}
+INNER_SANDBOX = {profile.sandbox.enabled!r}
+ALLOW_UNSANDBOXED = {profile.sandbox.allow_unsandboxed_commands!r}
 
 
 def reply(decision: str, reason: str | None = None) -> int:
@@ -1269,6 +1378,8 @@ def main() -> int:
     args = tc.get("args") or {{}}
 
     if tool in ("search_web", "read_url_content"):
+        if INTERNET_ACCESS:
+            return reply("allow")
         return reply("deny", "aivory: web search and URL fetching are disabled in this sandbox.")
 
     if "browser_run_code_unsafe" in tool or (
@@ -1297,6 +1408,10 @@ def main() -> int:
 
     if tool == "run_command":
         if args.get("BypassSandbox"):
+            if not INNER_SANDBOX:
+                return reply("allow")
+            if not ALLOW_UNSANDBOXED:
+                return reply("deny", "aivory: bypassing the terminal sandbox is disabled in this profile.")
             return reply("ask", "Running outside the terminal sandbox requires your approval.")
         return reply("allow")
 
@@ -1306,7 +1421,7 @@ def main() -> int:
                 continue
             if READONLY_CFG.search(text):
                 return reply("deny", "aivory: agent and sandbox configuration files are read-only.")
-            if not under(text, (*WRITABLE_REPO_PATHS, "/tmp")):
+            if not under(text, (*WRITABLE_REPO_PATHS, "/tmp", *EXTRA_WRITE_PATHS)):
                 return reply("deny", "aivory: write only inside writable repositories, /tmp, or agent memory.")
         return reply("allow")
 
@@ -1318,8 +1433,11 @@ def main() -> int:
             "/home/agent/.gemini/antigravity-cli",
             "/home/agent/.gemini/config/rules",
             "/home/agent/.gemini/config/skills",
+            *EXTRA_WRITE_PATHS,
         )
         for text in texts:
+            if under(text, EXTRA_DENY_READ_PATHS):
+                return reply("deny", f"aivory: '{{text}}' is denied by profile sandbox rules.")
             if not under(text, allowed_read):
                 return reply("ask")
         return reply("allow")
@@ -1371,9 +1489,27 @@ def render_agents_md(profile: Profile) -> str:
         "",
         "## Network",
         "",
-        "- Direct internet access and host service access are disabled.",
-        "- Only your model provider API is reachable through the sandbox proxy.",
+        *(
+            [
+                "- Direct internet access is enabled for this profile.",
+                "- Use `aivory --squid` on launch to restrict egress through Squid for a single session.",
+            ]
+            if profile.network.internet_access
+            else [
+                "- Direct internet access and host service access are disabled.",
+                "- Only your model provider API is reachable through the sandbox proxy.",
+            ]
+        ),
     ])
+
+    if not profile.sandbox.enabled:
+        lines.extend([
+            "",
+            "## Inner sandbox",
+            "",
+            "- The inner bubblewrap sandbox is disabled in this profile.",
+            "- Isolation is still enforced by the outer rootless Podman container, read-only rootfs, and secret masks.",
+        ])
 
     if profile.features.session_git:
         lines.extend([
@@ -1447,11 +1583,13 @@ def generate_all(
     *,
     assets_dir: Path = ASSETS_DIR,
     agents_stamp: str = "0",
+    compose_filename: str = "compose.yml",
+    generated_subdir: str = "generated",
 ) -> GeneratedArtifacts:
     """Write Dockerfile, compose.yml, AGENTS.md, and all agent/service configs into state_dir."""
     profile.check()
     state_dir.mkdir(parents=True, exist_ok=True)
-    gen_dir = state_dir / "generated"
+    gen_dir = state_dir / generated_subdir
 
     # Runtime directories expected by compose bind mounts.
     for sub in ("empty", "logs", "clipboard"):
@@ -1474,11 +1612,12 @@ def generate_all(
         state_dir,
         assets_dir=assets_dir,
         agents_stamp=agents_stamp,
+        generated_subdir=generated_subdir,
     )
     agents_md_text = render_agents_md(profile)
 
     dockerfile_path = state_dir / "Dockerfile"
-    compose_path = state_dir / "compose.yml"
+    compose_path = state_dir / compose_filename
     agents_md_path = gen_dir / "AGENTS.md"
 
     _atomic_write(dockerfile_path, dockerfile_text, 0o644)
@@ -1493,6 +1632,7 @@ def generate_all(
         _atomic_write(gen_dir / "claude" / "guard.py", render_claude_guard(profile), 0o755)
     if "codex" in enabled:
         _atomic_write(gen_dir / "codex" / "config.toml", render_codex_config(profile), 0o644)
+        _atomic_write(gen_dir / "codex" / "requirements.toml", render_codex_requirements(profile), 0o644)
     if "agy" in enabled:
         _atomic_write(gen_dir / "agy" / "settings.json", render_agy_settings(profile), 0o644)
         _atomic_write(gen_dir / "agy" / "mcp_config.json", render_agy_mcp(profile), 0o644)

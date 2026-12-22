@@ -11,6 +11,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from unittest import mock
+
 from aivory import __version__
 from aivory.cli import main as cli_main
 from aivory.profiles import (
@@ -20,13 +22,15 @@ from aivory.profiles import (
     load_profile,
     save_draft,
     save_profile,
+    set_active_profile,
 )
-from aivory.runtime import AivoryRuntimeError, compose_cmd, resolve_workdir, show_logs
-from aivory.schema import RepoConfig, ServiceConfig, default_profile
+from aivory.runtime import AivoryRuntimeError, compose_cmd, prepare, resolve_workdir, show_logs, start_services
+from aivory.schema import NetworkConfig, RepoConfig, SandboxConfig, ServiceConfig, default_profile
 from aivory.wizard import (
     available_commands_for_profile,
     build_profile_from_wizard_state,
     default_wizard_state,
+    parse_csv_or_lines,
     parse_csv_or_space,
     profile_to_wizard_state,
     suggested_toolchains_for_services,
@@ -87,6 +91,49 @@ class TestRuntimeHelpers(unittest.TestCase):
             self.assertEqual(rc2, 0)
             self.assertIn("dev", buf2.getvalue())
 
+    def test_start_services_and_prepare_force_squid(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "app"
+            repo.mkdir()
+            sdir = root / "state"
+
+            open_prof = default_profile("open", repos=[RepoConfig(path=str(repo), name="app")])
+            open_prof.network = NetworkConfig(internet_access=True)
+            open_prof.sandbox = SandboxConfig(network_access=True, allowed_domains=["example.org"])
+
+            # Open network with no sidecars must NOT invoke podman compose up.
+            with mock.patch("aivory.runtime.subprocess.run") as mrun:
+                start_services(open_prof, sdir, "podman-compose", "claude")
+                mrun.assert_not_called()
+
+            # force_squid=True starts proxy-claude even when profile has open network.
+            with mock.patch("aivory.runtime.subprocess.run") as mrun:
+                mrun.return_value = subprocess.CompletedProcess([], 0, "", "")
+                start_services(
+                    open_prof,
+                    sdir,
+                    "podman-compose",
+                    "claude",
+                    force_squid=True,
+                    compose_file=sdir / "compose.squid.yml",
+                )
+                mrun.assert_called_once()
+                cmd = mrun.call_args[0][0]
+                self.assertIn("proxy-claude", cmd)
+                self.assertIn(str(sdir / "compose.squid.yml"), cmd)
+
+            # prepare() normal vs force_squid=True generate separate files.
+            _, norm_art = prepare(open_prof, sdir)
+            _, squid_art = prepare(open_prof, sdir, force_squid=True)
+            self.assertEqual(norm_art.compose_path.name, "compose.yml")
+            self.assertEqual(squid_art.compose_path.name, "compose.squid.yml")
+            self.assertTrue(norm_art.compose_path.is_file())
+            self.assertTrue(squid_art.compose_path.is_file())
+            self.assertIn("generated-squid", str(squid_art.generated_dir))
+            self.assertNotIn("HTTPS_PROXY", norm_art.compose_path.read_text(encoding="utf-8"))
+            self.assertIn("HTTPS_PROXY", squid_art.compose_path.read_text(encoding="utf-8"))
+
 
 class TestWizardLogic(unittest.TestCase):
     def test_wizard_file_compiles(self) -> None:
@@ -95,6 +142,7 @@ class TestWizardLogic(unittest.TestCase):
 
     def test_helpers_and_build_profile(self) -> None:
         self.assertEqual(parse_csv_or_space("jq, curl  jq\nsqlite3"), ["jq", "curl", "sqlite3"])
+        self.assertEqual(parse_csv_or_lines("uv *, docker *\nuv *\n  pytest -q  "), ["uv *", "docker *", "pytest -q"])
         self.assertEqual(
             suggested_toolchains_for_services(["postgres", "mariadb", "mysql", "redis"]),
             ["pg-client", "mariadb-client", "redis-tools"],
@@ -124,8 +172,22 @@ class TestWizardLogic(unittest.TestCase):
             cpus="2",
             pids_limit="256",
             tmp_size="1g",
+            internet_access=True,
+            sandbox_enabled=True,
+            sandbox_auto_allow_bash=False,
+            sandbox_allow_unsandboxed=False,
+            sandbox_approval_policy="untrusted",
+            sandbox_use_default_excluded=False,
+            selected_excluded_commands=["uv *", "docker *"],
+            sandbox_excluded_commands="mycli *, uv *",
+            sandbox_allow_write="/var/cache/pip",
+            sandbox_deny_read="/etc/shadow",
+            sandbox_network_access=True,
+            sandbox_allowed_domains="github.com *.npmjs.org",
+            sandbox_allow_local_binding=True,
         )
         self.assertEqual(p.validate(), [])
+        self.assertEqual(p.sandbox.excluded_commands, ["uv *", "docker *", "mycli *"])
         cmds = dict(available_commands_for_profile(p))
         self.assertIn("aivory claude", cmds)
         self.assertIn("aivory agy", cmds)
@@ -135,9 +197,12 @@ class TestWizardLogic(unittest.TestCase):
         self.assertIn("aivory redis", cmds)
         self.assertIn("aivory logs [target]", cmds)
         self.assertIn("aivory db-reset [service]", cmds)
+        self.assertIn("aivory --squid [cmd]", cmds)
 
-        # JSON draft state round-trip (preserves active tab and profile fields).
+        # JSON draft state round-trip (preserves active tab, preset/custom split, and profile fields).
         state = profile_to_wizard_state(p, active_tab="tab-services")
+        self.assertEqual(state["selected_excluded_commands"], ["uv *", "docker *"])
+        self.assertEqual(state["sandbox_excluded_commands"], "mycli *")
         reloaded = json.loads(json.dumps(state))
         self.assertEqual(reloaded["active_tab"], "tab-services")
         p2 = wizard_state_to_profile(reloaded, existing=p)
@@ -209,11 +274,38 @@ class TestWizardLogic(unittest.TestCase):
                 self.assertEqual(reset_calls, [True])
                 self.assertEqual(tabs.active, "tab-repos")
 
-                # Save with Ctrl+S -> returns validated Profile cleanly.
+                # Switch to security tab and customize network + inner sandbox.
+                tabs.active = "tab-security"
+                await pilot.pause()
+                from textual.widgets import Input, SelectionList, Switch
+
+                app.query_one("#sw-internet-access", Switch).value = True
+                app.query_one("#sw-sandbox-enabled", Switch).value = False
+                excl_list = app.query_one("#list-sandbox-excluded", SelectionList)
+                excl_list.select("git *")
+                excl_list.select("uv *")
+                app.query_one("#inp-sandbox-excluded", Input).value = "mycli *, uv *"
+                await pilot.pause()
+
+                # Switch to masks tab, uncheck .docker and *.crt, then save with Ctrl+S.
+                tabs.active = "tab-masks"
+                await pilot.pause()
+
+                app.query_one("#list-mask-dirs", SelectionList).deselect(".docker")
+                app.query_one("#list-mask-files", SelectionList).deselect("*.crt")
+                await pilot.pause()
+
                 await pilot.press("ctrl+s")
                 await pilot.pause()
             self.assertIsNotNone(app.return_value)
             self.assertEqual(app.return_value.name, "tui-demo")
+            self.assertTrue(app.return_value.network.internet_access)
+            self.assertFalse(app.return_value.sandbox.enabled)
+            self.assertEqual(app.return_value.sandbox.excluded_commands, ["git *", "uv *", "mycli *"])
+            self.assertIn(".docker", app.return_value.masks.exclude_dir_names)
+            self.assertIn("*.crt", app.return_value.masks.exclude_file_names)
+            self.assertIn(".env", app.return_value.effective_masks()["file_names"])
+            self.assertIn("*.pem", app.return_value.effective_masks()["file_names"])
 
             # Resume from saved draft directly on tab-services.
             app2 = create_wizard_app(
@@ -228,6 +320,22 @@ class TestWizardLogic(unittest.TestCase):
 
                 await pilot.pause()
                 self.assertEqual(app2.query_one("#tabs", TabbedContent).active, "tab-services")
+
+            # Verify labels wrap cleanly without clipping on an 80-column viewport.
+            app3 = create_wizard_app(default_name="wrap-check")
+            async with app3.run_test(size=(80, 30)) as pilot:
+                from textual.widgets import TabbedContent
+
+                app3.query_one("#tabs", TabbedContent).active = "tab-security"
+                await pilot.pause()
+                for cls in (".hint", ".section-title", ".switch-label"):
+                    for w in app3.query(f"#tab-security {cls}"):
+                        self.assertLessEqual(w.size.width, 80, f"{cls} too wide: {w}")
+                        self.assertGreaterEqual(
+                            w.size.height,
+                            w.virtual_size.height,
+                            f"{cls} clipped: size={w.size} virtual={w.virtual_size}",
+                        )
 
         asyncio.run(_exercise())
 
@@ -258,6 +366,7 @@ class TestCliCommands(unittest.TestCase):
                 rc, out, _ = self._run_cli(["help"])
                 self.assertEqual(rc, 0)
                 self.assertIn("aivory", out)
+                self.assertIn("--squid", out)
 
                 rc, out, _ = self._run_cli(["profile", "list"])
                 self.assertEqual(rc, 0)
@@ -294,6 +403,32 @@ class TestCliCommands(unittest.TestCase):
                 rc, out, _ = self._run_cli(["profile", "delete", "demo"])
                 self.assertEqual(rc, 0)
                 self.assertIsNone(get_active_profile())
+
+                # CLI --squid flag propagation on open-network profile.
+                p_open = default_profile("opencli", repos=[RepoConfig(path=str(r1), name="repo1")])
+                p_open.network = NetworkConfig(internet_access=True)
+                save_profile(p_open)
+                with (
+                    mock.patch("aivory.cli._ensure_podman_ready", return_value="podman-compose"),
+                    mock.patch("aivory.cli.ensure_image"),
+                    mock.patch("aivory.cli.start_services") as m_start,
+                    mock.patch("aivory.cli.run_in_container", return_value=0) as m_run,
+                ):
+                    rc, _, err = self._run_cli(["-p", "opencli", "--squid"])
+                    self.assertEqual(rc, 0)
+                    self.assertIn("--squid active", err)
+                    self.assertTrue(m_start.call_args.kwargs["force_squid"])
+                    self.assertEqual(m_start.call_args.kwargs["compose_file"].name, "compose.squid.yml")
+                    self.assertEqual(m_run.call_args.kwargs["compose_file"].name, "compose.squid.yml")
+
+                    # Bare `aivory --squid` with active profile
+                    set_active_profile("opencli")
+                    m_start.reset_mock()
+                    m_run.reset_mock()
+                    rc, _, err = self._run_cli(["--squid", "shell"])
+                    self.assertEqual(rc, 0)
+                    self.assertTrue(m_start.call_args.kwargs["force_squid"])
+                    self.assertEqual(m_run.call_args.args[4], "shell")
             finally:
                 if old_cfg is None:
                     os.environ.pop("AIVORY_CONFIG_DIR", None)

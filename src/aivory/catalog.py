@@ -417,3 +417,23 @@ DEFAULT_MASK_PRESET = MaskPreset(
         ".pre-commit-config.yaml",
     ),
 )
+
+
+COMMON_EXCLUDED_COMMANDS: tuple[tuple[str, str], ...] = (
+    ("git *", "Git commands via the isolated session-git wrapper"),
+    ("uv *", "Python uv package and project manager"),
+    ("pip *", "Python pip package installer"),
+    ("poetry *", "Python Poetry dependency manager"),
+    ("pnpm *", "Node.js pnpm package manager"),
+    ("yarn *", "Node.js Yarn package manager"),
+    ("bun *", "Bun JavaScript runtime and package manager"),
+    ("docker *", "Docker CLI"),
+    ("podman *", "Podman CLI"),
+    ("curl *", "HTTP requests with curl"),
+    ("wget *", "HTTP downloads with wget"),
+    ("ssh *", "SSH client"),
+    ("gh *", "GitHub CLI"),
+    ("terraform *", "Terraform CLI"),
+    ("kubectl *", "Kubernetes CLI"),
+    ("ansible *", "Ansible CLI"),
+)

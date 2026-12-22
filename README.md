@@ -7,7 +7,8 @@ Ogni ambiente è descritto da un **profilo TOML** (`~/.config/aivory/profiles/<n
 ## Garanzie di sicurezza
 
 - **Podman rootless**: utente mappato al tuo UID (`keep-id`), root filesystem in sola lettura, `cap_drop: ALL`, `no-new-privileges`.
-- **Rete chiusa + proxy dedicato per provider**: reti `internal` senza accesso diretto a internet né ai servizi dell'host; ogni agente raggiunge solo il proprio provider attraverso uno Squid dedicato con allowlist.
+- **Rete configurabile + override `--squid`**: di default reti `internal` senza accesso diretto a internet né ai servizi dell'host (ogni agente raggiunge solo il proprio provider via Squid con allowlist). Puoi abilitare l'accesso diretto alla rete nel profilo durante `aivory init`/`config` e forzare comunque Squid per un singolo avvio con `aivory --squid`.
+- **Sandbox bubblewrap interna personalizzabile**: abilita/disabilita bubblewrap (`bwrap`/`codex sandbox`/`agy --sandbox`), personalizza `excludedCommands`, `allowWrite`, `denyRead`, policy di approvazione/bypass e accesso di rete interno alla sandbox.
 - **Mascheramento segreti fail-closed**: preset generico personalizzabile (`.git`, `.env*`, chiavi/certificati, `secrets/`, credenziali cloud, `readonly_paths` su config agenti/editor), tracking inode contro rename e verifica all'avvio.
 - **Multi-repository con `session-git` isolato**: le `.git` reali restano invisibili; ogni repo `rw` ottiene un proprio `session-git` con un singolo commit baseline, accessibile trasparentemente tramite il wrapper `git`.
 - **Policy agenti non scavalcabili**: `AGENTS.md`, managed settings e hook `guard.py` vengono generati dinamicamente in `~/.local/state/aivory/<profilo>/generated/` (mai scritti nei tuoi repository).
@@ -56,7 +57,7 @@ Gli artefatti generati (`Dockerfile`, `compose.yml`, `compose.masks.yml`, `gener
 ## Comandi principali
 
 ```bash
-aivory [-p <profilo>] [-r <repo>] ...  seleziona profilo e/o repo iniziale
+aivory [-p <profilo>] [-r <repo>] [--squid] ...  seleziona profilo, repo iniziale o forza Squid per questo avvio
 aivory [claude|codex|agy] [args...]    avvia un agente
 aivory shell [agent]                  bash nel sandbox
 aivory run [agent] -- <cmd...>        esegue un comando nel sandbox

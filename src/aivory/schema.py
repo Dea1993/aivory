@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import re
 import tomllib
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -20,6 +20,7 @@ from .catalog import (
 
 PROFILE_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 REPO_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+VALID_APPROVAL_POLICIES = ("on-request", "untrusted", "never")
 
 
 class ValidationError(ValueError):
@@ -118,6 +119,26 @@ class FeaturesConfig:
     service_logs: bool = True
 
 
+@dataclass
+class NetworkConfig:
+    internet_access: bool = False
+
+
+@dataclass
+class SandboxConfig:
+    enabled: bool = True
+    auto_allow_bash: bool = True
+    allow_unsandboxed_commands: bool = True
+    approval_policy: str = "on-request"
+    use_default_excluded_commands: bool = True
+    excluded_commands: list[str] = field(default_factory=list)
+    allow_write: list[str] = field(default_factory=list)
+    deny_read: list[str] = field(default_factory=list)
+    network_access: bool = False
+    allowed_domains: list[str] = field(default_factory=list)
+    allow_local_binding: bool = False
+
+
 def _dedupe_extend(target: list[str], items: list[str] | tuple[str, ...], *, ci: bool = False) -> None:
     seen = {x.lower() if ci else x for x in target}
     for item in items:
@@ -158,6 +179,16 @@ class Profile:
     masks: MaskConfig = field(default_factory=MaskConfig)
     resources: ResourcesConfig = field(default_factory=ResourcesConfig)
     features: FeaturesConfig = field(default_factory=FeaturesConfig)
+    network: NetworkConfig = field(default_factory=NetworkConfig)
+    sandbox: SandboxConfig = field(default_factory=SandboxConfig)
+
+    def with_squid_override(self) -> Profile:
+        """Return a copy of this profile with egress restricted via Squid."""
+        return replace(
+            self,
+            network=NetworkConfig(internet_access=False),
+            sandbox=replace(self.sandbox, network_access=False, allowed_domains=[]),
+        )
 
     def enabled_agents(self) -> list[str]:
         return [aid for aid, cfg in self.agents.items() if cfg.enabled]
@@ -343,6 +374,28 @@ class Profile:
         if self.features.browser_slowmo < 0:
             errors.append("features.browser_slowmo must be >= 0.")
 
+        if self.sandbox.approval_policy not in VALID_APPROVAL_POLICIES:
+            allowed = ", ".join(VALID_APPROVAL_POLICIES)
+            errors.append(
+                f"sandbox.approval_policy '{self.sandbox.approval_policy}' must be one of: {allowed}."
+            )
+        for field_name in ("allow_write", "deny_read"):
+            for entry in getattr(self.sandbox, field_name):
+                if not entry or not entry.startswith("/") or "\n" in entry or "\t" in entry:
+                    errors.append(
+                        f"sandbox.{field_name}: '{entry}' must be an absolute path without newlines or tabs."
+                    )
+        for domain in self.sandbox.allowed_domains:
+            if not domain or any(ch.isspace() for ch in domain):
+                errors.append(
+                    f"sandbox.allowed_domains: '{domain}' must be non-empty without whitespace."
+                )
+        for cmd in self.sandbox.excluded_commands:
+            if "\n" in cmd or "\t" in cmd:
+                errors.append(
+                    f"sandbox.excluded_commands: '{cmd}' must not contain newlines or tabs."
+                )
+
         return errors
 
     def check(self) -> None:
@@ -525,6 +578,32 @@ def profile_to_toml(profile: Profile) -> str:
         ],
     )
 
+    _emit_table(
+        lines,
+        "network",
+        [
+            ("internet_access", profile.network.internet_access),
+        ],
+    )
+
+    _emit_table(
+        lines,
+        "sandbox",
+        [
+            ("enabled", profile.sandbox.enabled),
+            ("auto_allow_bash", profile.sandbox.auto_allow_bash),
+            ("allow_unsandboxed_commands", profile.sandbox.allow_unsandboxed_commands),
+            ("approval_policy", profile.sandbox.approval_policy),
+            ("use_default_excluded_commands", profile.sandbox.use_default_excluded_commands),
+            ("excluded_commands", list(profile.sandbox.excluded_commands)),
+            ("allow_write", list(profile.sandbox.allow_write)),
+            ("deny_read", list(profile.sandbox.deny_read)),
+            ("network_access", profile.sandbox.network_access),
+            ("allowed_domains", list(profile.sandbox.allowed_domains)),
+            ("allow_local_binding", profile.sandbox.allow_local_binding),
+        ],
+    )
+
     return "\n".join(lines) + "\n"
 
 
@@ -621,6 +700,26 @@ def profile_from_toml(text: str) -> Profile:
         service_logs=bool(raw_feat.get("service_logs", True)),
     )
 
+    raw_net = raw.get("network", {})
+    network = NetworkConfig(
+        internet_access=bool(raw_net.get("internet_access", False)),
+    )
+
+    raw_sbx = raw.get("sandbox", {})
+    sandbox = SandboxConfig(
+        enabled=bool(raw_sbx.get("enabled", True)),
+        auto_allow_bash=bool(raw_sbx.get("auto_allow_bash", True)),
+        allow_unsandboxed_commands=bool(raw_sbx.get("allow_unsandboxed_commands", True)),
+        approval_policy=str(raw_sbx.get("approval_policy", "on-request")),
+        use_default_excluded_commands=bool(raw_sbx.get("use_default_excluded_commands", True)),
+        excluded_commands=list(raw_sbx.get("excluded_commands", [])),
+        allow_write=list(raw_sbx.get("allow_write", [])),
+        deny_read=list(raw_sbx.get("deny_read", [])),
+        network_access=bool(raw_sbx.get("network_access", False)),
+        allowed_domains=list(raw_sbx.get("allowed_domains", [])),
+        allow_local_binding=bool(raw_sbx.get("allow_local_binding", False)),
+    )
+
     return Profile(
         name=str(raw.get("name", "")),
         default_agent=str(raw.get("default_agent", "claude")),
@@ -633,4 +732,6 @@ def profile_from_toml(text: str) -> Profile:
         masks=masks,
         resources=resources,
         features=features,
+        network=network,
+        sandbox=sandbox,
     )

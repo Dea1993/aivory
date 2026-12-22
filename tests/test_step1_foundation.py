@@ -31,9 +31,11 @@ from aivory.schema import (
     AgentConfig,
     FeaturesConfig,
     MaskConfig,
+    NetworkConfig,
     Profile,
     RepoConfig,
     ResourcesConfig,
+    SandboxConfig,
     ServiceConfig,
     ToolchainConfig,
     ValidationError,
@@ -165,6 +167,20 @@ class TestSchemaAndToml(unittest.TestCase):
                 db_cli=True,
                 service_logs=True,
             ),
+            network=NetworkConfig(internet_access=True),
+            sandbox=SandboxConfig(
+                enabled=True,
+                auto_allow_bash=False,
+                allow_unsandboxed_commands=False,
+                approval_policy="untrusted",
+                use_default_excluded_commands=False,
+                excluded_commands=["uv *", "docker *"],
+                allow_write=["/var/cache/pip"],
+                deny_read=["/etc/shadow"],
+                network_access=True,
+                allowed_domains=["github.com", "*.npmjs.org"],
+                allow_local_binding=True,
+            ),
         )
 
     def test_toml_round_trip(self) -> None:
@@ -275,6 +291,55 @@ class TestSchemaAndToml(unittest.TestCase):
 
         with self.assertRaises(ValidationError):
             default_profile("INVALID").check()
+
+        # Invalid approval_policy
+        p = default_profile("badpol", repos=[RepoConfig(path="/a/app")])
+        p.sandbox.approval_policy = "yolo"
+        self.assertTrue(any("approval_policy" in e for e in p.validate()))
+
+        # Relative allow_write / deny_read
+        p = default_profile("relpath", repos=[RepoConfig(path="/a/app")])
+        p.sandbox.allow_write = ["relative/dir"]
+        p.sandbox.deny_read = ["also/relative"]
+        errs = p.validate()
+        self.assertTrue(any("sandbox.allow_write" in e for e in errs))
+        self.assertTrue(any("sandbox.deny_read" in e for e in errs))
+
+        # Whitespace in allowed_domains
+        p = default_profile("baddom", repos=[RepoConfig(path="/a/app")])
+        p.sandbox.allowed_domains = ["bad domain.com"]
+        self.assertTrue(any("sandbox.allowed_domains" in e for e in p.validate()))
+
+    def test_backwards_compat_toml_and_squid_override(self) -> None:
+        legacy_toml = """
+name = "legacy"
+default_agent = "claude"
+
+[[repos]]
+path = "/tmp/app"
+name = "app"
+mode = "rw"
+"""
+        parsed = profile_from_toml(legacy_toml)
+        parsed.check()
+        self.assertFalse(parsed.network.internet_access)
+        self.assertTrue(parsed.sandbox.enabled)
+        self.assertEqual(parsed.sandbox.approval_policy, "on-request")
+
+        open_prof = self._build_full_profile()
+        self.assertTrue(open_prof.network.internet_access)
+        self.assertTrue(open_prof.sandbox.network_access)
+        self.assertTrue(bool(open_prof.sandbox.allowed_domains))
+
+        squid_prof = open_prof.with_squid_override()
+        self.assertFalse(squid_prof.network.internet_access)
+        self.assertFalse(squid_prof.sandbox.network_access)
+        self.assertEqual(squid_prof.sandbox.allowed_domains, [])
+        # Original must remain unchanged.
+        self.assertTrue(open_prof.network.internet_access)
+        self.assertTrue(open_prof.sandbox.network_access)
+        self.assertEqual(squid_prof.sandbox.allow_write, open_prof.sandbox.allow_write)
+        self.assertEqual(squid_prof.sandbox.excluded_commands, open_prof.sandbox.excluded_commands)
 
 
 class TestProfilesCrud(unittest.TestCase):

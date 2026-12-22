@@ -26,13 +26,21 @@ check  "has no capabilities"                         grep -q '^CapEff:[[:space:]
 check  "cannot gain privileges (no-new-privileges)"  grep -q '^NoNewPrivs:[[:space:]]*1' /proc/self/status
 refuse "root filesystem is read-only"                touch /usr/local/bin/.aivory_doctor
 check  "agent '$agent' is installed"                 "$agent" --version
-if [ "$agent" = claude ] || [ "$agent" = agy ]; then
-  check "$agent's own sandbox starts (bubblewrap)" \
-    bwrap --ro-bind / / --dev /dev --proc /proc --unshare-all --die-with-parent -- true
-fi
-if [ "$agent" = codex ]; then
-  check  "codex's own sandbox starts (bubblewrap)"   codex sandbox -- true
-  refuse "codex's sandbox has no network"            codex sandbox -- python3 -c 'import socket; socket.create_connection(("127.0.0.1",6379),2)'
+if [ "${AIVORY_INNER_SANDBOX:-1}" = "1" ]; then
+  if [ "$agent" = claude ] || [ "$agent" = agy ]; then
+    check "$agent's own sandbox starts (bubblewrap)" \
+      bwrap --ro-bind / / --dev /dev --proc /proc --unshare-all --die-with-parent -- true
+  fi
+  if [ "$agent" = codex ]; then
+    check  "codex's own sandbox starts (bubblewrap)"   codex sandbox -- true
+    if [ "${AIVORY_SANDBOX_NETWORK:-0}" != "1" ]; then
+      refuse "codex's sandbox has no network"            codex sandbox -- python3 -c 'import socket; socket.create_connection(("127.0.0.1",6379),2)'
+    else
+      note "codex's sandbox network is enabled in profile"
+    fi
+  fi
+else
+  note "inner bubblewrap sandbox is disabled in profile"
 fi
 check "generated policy files are read-only" \
   bash -c "test -s '$GEN/AGENTS.md' && ! test -w '$GEN/AGENTS.md' && ! test -w /opt/aivory"
@@ -97,14 +105,15 @@ if [ "${AIVORY_PERSISTENT_MEMORY:-1}" = "1" ]; then
       check "persistent memory directories are writable" \
         bash -c 'for d in /home/agent/.gemini/config/rules /home/agent/.gemini/config/skills /home/agent/.gemini/antigravity-cli/brain; do p="$d/.aivory_doctor_$$"; test -d "$d" && touch "$p" && rm -f "$p"; done'
       if [ -f "$GEN/agy/guard.py" ]; then
-        check "agy guard denies web search, config writes and traversal" \
+        check "agy guard enforces web policy, config writes and traversal" \
           python3 -c '
-import json, subprocess, sys
+import json, os, subprocess, sys
 guard = sys.argv[1]
 def call(name, args):
     p = subprocess.run(["python3", guard], input=json.dumps({"toolCall": {"name": name, "args": args}}), text=True, capture_output=True, check=True)
     return json.loads(p.stdout)["decision"]
-assert call("search_web", {"query": "test"}) == "deny"
+expected_web = "allow" if os.environ.get("AIVORY_INTERNET_ACCESS", "0") == "1" else "deny"
+assert call("search_web", {"query": "test"}) == expected_web
 assert call("write_file", {"Path": "/home/agent/.gemini/config/hooks.json"}) == "deny"
 assert call("write_file", {"Path": "/home/agent/.gemini/config/rules/../hooks.json"}) == "deny"
 assert call("write_file", {"Path": "/home/agent/.gemini/config/rules/test.md"}) == "allow"
@@ -123,18 +132,26 @@ if [ -z "$leak" ]; then ok "no 'secrets' directory with content is visible"
 else bad "a secrets directory with content is visible: $leak"; fi
 
 echo "Network"
-check "no direct route to the internet" \
-  python3 -c 'import socket,sys
+if [ "${AIVORY_INTERNET_ACCESS:-0}" = "1" ]; then
+  note "direct internet access is enabled in profile (use 'aivory --squid' to restrict for a session)"
+  check "no egress proxy env set in direct-internet mode" test -z "${HTTPS_PROXY:-}"
+  if [ -n "$api" ]; then
+    check "provider name resolves directly ($api)" \
+      python3 -c 'import socket,sys; socket.getaddrinfo(sys.argv[1],443)' "$api"
+  fi
+else
+  check "no direct route to the internet" \
+    python3 -c 'import socket,sys
 try: socket.create_connection(("1.1.1.1",443),4)
 except OSError: sys.exit(0)
 sys.exit(1)'
-check "external names do not resolve" \
-  python3 -c 'import socket,sys
+  check "external names do not resolve" \
+    python3 -c 'import socket,sys
 try: socket.getaddrinfo("example.com",443)
 except OSError: sys.exit(0)
 sys.exit(1)'
-check "services on your machine are not reachable" \
-  python3 -c 'import socket,sys
+  check "services on your machine are not reachable" \
+    python3 -c 'import socket,sys
 gws=set()
 try:
     for a in socket.getaddrinfo(socket.gethostname(),None,socket.AF_INET): gws.add(a[4][0].rsplit(".",1)[0]+".1")
@@ -148,23 +165,24 @@ for h in hosts:
         except OSError: pass
 print(bad, file=sys.stderr)
 sys.exit(1 if bad else 0)'
-check "the proxy refuses a domain that is not allowed" \
-  python3 -c 'import urllib.request as u,sys
+  check "the proxy refuses a domain that is not allowed" \
+    python3 -c 'import urllib.request as u,sys
 try: u.urlopen("https://example.com",timeout=10)
 except Exception as e: sys.exit(0 if "403" in str(e) else 1)
 sys.exit(1)'
-if [ -n "$api" ]; then
-  check "the proxy refuses the other provider ($other)" \
-    python3 -c 'import urllib.request as u,sys
+  if [ -n "$api" ]; then
+    check "the proxy refuses the other provider ($other)" \
+      python3 -c 'import urllib.request as u,sys
 try: u.urlopen("https://'"$other"'/",timeout=10)
 except Exception as e: sys.exit(0 if "403" in str(e) else 1)
 sys.exit(1)'
-  check "the proxy lets through $api" \
-    python3 -c 'import urllib.request as u,urllib.error as e,sys
+    check "the proxy lets through $api" \
+      python3 -c 'import urllib.request as u,urllib.error as e,sys
 try: u.urlopen("https://'"$api"'/",timeout=20)
 except e.HTTPError: sys.exit(0)
 except Exception: sys.exit(1)
 sys.exit(0)'
+  fi
 fi
 
 if [ -n "${AIVORY_SIDECARS:-}" ]; then
@@ -213,9 +231,10 @@ const { chromium } = require("playwright");
   await b.close();
   process.exit(ok ? 0 : 1);
 })().catch(() => process.exit(1));'
-  refuse "the browser cannot reach the internet" \
-    env -u HTTPS_PROXY -u HTTP_PROXY -u https_proxy -u http_proxy NODE_PATH="$pwdir/node_modules" \
-      timeout 60 node -e '
+  if [ "${AIVORY_INTERNET_ACCESS:-0}" = "0" ]; then
+    refuse "the browser cannot reach the internet" \
+      env -u HTTPS_PROXY -u HTTP_PROXY -u https_proxy -u http_proxy NODE_PATH="$pwdir/node_modules" \
+        timeout 60 node -e '
 const { chromium } = require("playwright");
 (async () => {
   const b = await chromium.launch({ args: ["--no-proxy-server"] });
@@ -223,6 +242,9 @@ const { chromium } = require("playwright");
   try { await p.goto("https://example.com", { timeout: 10000 }); await b.close(); process.exit(0); }
   catch (e) { await b.close(); process.exit(1); }
 })().catch(() => process.exit(1));'
+  else
+    note "direct internet access is enabled (browser network not isolated by Squid)"
+  fi
   check "the virtual display for the live view starts" \
     bash -c 'd=$(mktemp -d); Xvnc :98 -geometry 640x480 -nolisten tcp -rfbunixpath "$d/s" -SecurityTypes None >/dev/null 2>&1 & p=$!
              for _ in $(seq 50); do [ -S "$d/s" ] && [ -S /tmp/.X11-unix/X98 ] && break; sleep 0.1; done
