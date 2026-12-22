@@ -1,75 +1,94 @@
 # aivory
 
-Sandbox Podman rootless polimorfico per coding agent (**Claude Code**, **Codex**, **Antigravity CLI**).
+Polymorphic rootless Podman sandbox for coding agents (**Claude Code**, **Codex**, **Antigravity CLI**).
 
-Ogni ambiente è descritto da un **profilo TOML** (`~/.config/aivory/profiles/<nome>.toml`) configurabile tramite **wizard TUI in Textual**. Puoi montare uno o più repository (`rw` o `ro`), scegliere quali agenti, toolchain, pacchetti extra e servizi sidecar installare, e personalizzare le maschere segreti.
+Each environment is defined by a **TOML profile** (`~/.config/aivory/profiles/<name>.toml`) configured through a **Textual TUI wizard**. You can mount one or more repositories (`rw` or `ro`), choose which agents, toolchains, extra packages, and sidecar services to install, tune the inner bubblewrap sandbox, and customize secret masks.
 
-## Garanzie di sicurezza
+## Security Guarantees
 
-- **Podman rootless**: utente mappato al tuo UID (`keep-id`), root filesystem in sola lettura, `cap_drop: ALL`, `no-new-privileges`.
-- **Rete configurabile + override `--squid`**: di default reti `internal` senza accesso diretto a internet né ai servizi dell'host (ogni agente raggiunge solo il proprio provider via Squid con allowlist). Puoi abilitare l'accesso diretto alla rete nel profilo durante `aivory init`/`config` e forzare comunque Squid per un singolo avvio con `aivory --squid`.
-- **Sandbox bubblewrap interna personalizzabile**: abilita/disabilita bubblewrap (`bwrap`/`codex sandbox`/`agy --sandbox`), personalizza `excludedCommands`, `allowWrite`, `denyRead`, policy di approvazione/bypass e accesso di rete interno alla sandbox.
-- **Mascheramento segreti fail-closed**: preset generico personalizzabile (`.git`, `.env*`, chiavi/certificati, `secrets/`, credenziali cloud, `readonly_paths` su config agenti/editor), tracking inode contro rename e verifica all'avvio.
-- **Multi-repository con `session-git` isolato**: le `.git` reali restano invisibili; ogni repo `rw` ottiene un proprio `session-git` con un singolo commit baseline, accessibile trasparentemente tramite il wrapper `git`.
-- **Policy agenti non scavalcabili**: `AGENTS.md`, managed settings e hook `guard.py` vengono generati dinamicamente in `~/.local/state/aivory/<profilo>/generated/` (mai scritti nei tuoi repository).
+- **Rootless Podman**: container user mapped to your UID (`keep-id`), read-only root filesystem, `cap_drop: ALL`, `no-new-privileges`.
+- **Configurable network + `--squid` override**: by default, `internal` networks with no direct access to the internet or host services (each agent reaches only its own provider through a dedicated Squid allowlist proxy). You can enable direct internet access per profile during `aivory init`/`config` and still force Squid for a single launch with `aivory --squid`.
+- **Customizable inner bubblewrap sandbox**: enable/disable nested bubblewrap (`bwrap` / `codex sandbox` / `agy --sandbox`), configure commands allowed to run outside bubblewrap (Claude Code), extra `allowWrite`/`denyRead` paths, approval/bypass policies, and inner sandbox network access.
+- **Fail-closed secret masking**: customizable default preset (`.git`, `.env*`, keys/certificates, `secrets/`, cloud credentials, and `readonly_paths` for agent/editor configs), inode tracking against renames, and startup verification.
+- **Multi-repository with isolated `session-git`**: real `.git` directories stay hidden; each `rw` repo gets its own single-commit baseline `session-git`, exposed transparently via the `git` wrapper.
+- **Tamper-proof agent policies**: `AGENTS.md`, managed settings, and `guard.py` hooks are generated dynamically in `~/.local/state/aivory/<profile>/generated/` (never written into your repositories).
 
-## Requisiti
+## Requirements
 
-- Linux con **Podman rootless** (>= 4.7)
-- **podman-compose** (o `docker-compose` v2)
-- **Python >= 3.11** (con modulo `venv`)
-- Opzionale per `Ctrl+V` screenshot: `wl-clipboard` (Wayland) oppure `xclip` (X11)
+- Linux with **rootless Podman** (>= 4.7)
+- **podman-compose** (or `docker-compose` v2)
+- **Python >= 3.11** (with `venv`)
+- Optional for `Ctrl+V` screenshot paste: `wl-clipboard` (Wayland) or `xclip` (X11)
 
-## Installazione
+## Installation
 
 ```bash
-cd /percorso/di/aivory
+cd /path/to/aivory
 ./install.sh
 ```
 
-Lo script crea/riusa `.venv`, installa `aivory` in modalità editable (`pip install -e .`), collega `~/.local/bin/aivory` e ricorda i prossimi passi.
+The installer creates/reuses `.venv`, installs `aivory` in editable mode (`pip install -e .`), links `~/.local/bin/aivory`, and prints the next steps.
 
-## Quick start
+## TUI Wizard (`aivory init` / `aivory config`)
+
+### 1. Profile & Repos — multi-repository (`rw` / `ro`)
+![Profile & Repos](docs/screenshots/wizard-repos.svg)
+
+### 2. Services — isolated sidecars (DB, cache, broker)
+![Services](docs/screenshots/wizard-services.svg)
+
+### 3. Network & Sandbox — direct egress vs `--squid` and bubblewrap
+![Network & Sandbox](docs/screenshots/wizard-security.svg)
+
+### 4. Summary — profile overview and enabled commands
+![Summary](docs/screenshots/wizard-summary.svg)
+
+## Documentation
+
+- [`docs/aivory_wizard.md`](docs/aivory_wizard.md) — detailed tab-by-tab guide to every option in `aivory init` and `aivory config`.
+- [`docs/aivory.md`](docs/aivory.md) — profiles, on-disk layout, advanced TOML options, security model, `--squid`, `session-git`, and persistence.
+
+## Quick Start
 
 ```bash
-aivory init          # wizard TUI Textual (salva la bozza in JSON e riprende se interrompi)
-aivory init --fresh  # ricomincia da zero ignorando un'eventuale bozza
-aivory build         # costruisce l'immagine minima per agenti/toolchain scelti
-aivory doctor        # esegue l'autotest di sicurezza dentro il container
-aivory               # avvia l'agente predefinito
+aivory init          # Textual TUI wizard (autosaves JSON draft and resumes if interrupted)
+aivory init --fresh  # start over ignoring any saved draft
+aivory build         # build the minimal image for the selected agents/toolchains
+aivory doctor        # run the security self-test inside the container
+aivory               # launch the default agent
 ```
 
-## Gestione profili e multi-repository
+## Profiles & Multi-Repository Management
 
 ```bash
 aivory profile list
-aivory profile use <nome>
-aivory profile show [nome]
-aivory config [nome]
-aivory profile add-repo ~/Projects/altro-repo --ro
-aivory profile rm-repo altro-repo
-aivory profile delete <nome>
+aivory profile use <name>
+aivory profile show [name]
+aivory config [name]
+aivory profile add-repo ~/Projects/other-repo --ro
+aivory profile rm-repo other-repo
+aivory profile delete <name>
 ```
 
-I profili vivono in `~/.config/aivory/profiles/<nome>.toml`.  
-Gli artefatti generati (`Dockerfile`, `compose.yml`, `compose.masks.yml`, `generated/AGENTS.md`, policy, log, browser, memoria persistente) vivono in `~/.local/state/aivory/<nome>/`.
+Profiles live in `~/.config/aivory/profiles/<name>.toml`.  
+Generated artifacts (`Dockerfile`, `compose.yml`, `compose.masks.yml`, `generated/AGENTS.md`, policies, logs, browser state, persistent memory) live in `~/.local/state/aivory/<name>/`.
 
-## Comandi principali
+## Main Commands
 
 ```bash
-aivory [-p <profilo>] [-r <repo>] [--squid] ...  seleziona profilo, repo iniziale o forza Squid per questo avvio
-aivory [claude|codex|agy] [args...]    avvia un agente
-aivory shell [agent]                  bash nel sandbox
-aivory run [agent] -- <cmd...>        esegue un comando nel sandbox
-aivory login [agent]                  login / API key
-aivory browser [agent] [opts] [prompt] agente con browser live noVNC
-aivory psql|mariadb|mysql|redis|valkey|mongosh [args...]  CLI dei sidecar
-aivory logs [target]                  segue l'output salvato da `make <target>`
-aivory doctor [agent]                 autotest completo
-aivory status                         configurazione e container attivi
-aivory build [--force]                (ri)costruisce l'immagine
-aivory update                         aggiorna immagini base e CLI agenti
-aivory proxy-log [agent]              log del proxy Squid
-aivory db-reset [service]             azzera il volume del DB sandbox
-aivory down                           ferma proxy e sidecar
+aivory [-p <profile>] [-r <repo>] [--squid] ...  select profile, starting repo, or force Squid for this launch
+aivory [claude|codex|agy] [args...]              start default or selected agent
+aivory shell [agent]                             interactive bash inside the sandbox
+aivory run [agent] -- <cmd...>                   run a command inside the sandbox
+aivory login [agent]                             log in / set API key
+aivory browser [agent] [opts] [prompt]           run agent with live noVNC browser
+aivory psql|mariadb|mysql|redis|valkey|mongosh [args...]  sidecar CLIs
+aivory logs [target]                             follow output captured by `make <target>`
+aivory doctor [agent]                            run full self-test
+aivory status                                    show configuration and running containers
+aivory build [--force]                           (re)build the sandbox image
+aivory update                                    update base images and agent CLIs
+aivory proxy-log [agent]                         inspect Squid proxy logs
+aivory db-reset [service]                        reset sandbox DB volume
+aivory down                                      stop proxies and sidecars
 ```

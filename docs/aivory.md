@@ -1,0 +1,173 @@
+# aivory Architecture & Reference
+
+This document explains how `aivory` profiles, isolation layers, wrappers, and persistence work under the hood — focusing on concepts not covered in `README.md` or `aivory help`.
+
+For a field-by-field walkthrough of the TUI wizard, see [`aivory_wizard.md`](aivory_wizard.md).
+
+---
+
+## Profiles & On-Disk Layout
+
+Every `aivory` environment is a standalone **profile** stored as TOML outside all repositories.
+
+### Configuration directory (`~/.config/aivory/`, override with `AIVORY_CONFIG_DIR`)
+
+| Path | Purpose |
+|---|---|
+| `profiles/<name>.toml` | Source of truth for a profile (repos, agents, toolchains, services, masks, network, sandbox, resources, features) |
+| `active` | Name of the default active profile (managed by `aivory profile use <name>`) |
+| `drafts/<name>.json` | Autosaved JSON draft for `aivory init` (or `edit-<name>.json` for `aivory config`) |
+
+### State directory (`~/.local/state/aivory/<profile>/`, override with `AIVORY_STATE_DIR`)
+
+All generated runtime artifacts live here — **nothing is ever written into your mounted repositories** except changes you or the agent intentionally make to `rw` repo files:
+
+| Path | Purpose |
+|---|---|
+| `Dockerfile` | Minimal container image definition for enabled agents/toolchains |
+| `compose.yml` | Generated rootless Podman compose stack |
+| `compose.squid.yml` | Separate compose stack generated only when launching with `aivory --squid` on an open-network profile |
+| `compose.masks.yml` | Bind-mount overrides covering secrets and read-only config paths |
+| `generated/` | Dynamic `AGENTS.md`, agent settings, `guard.py` hooks, Codex `requirements.toml`, Postgres init script |
+| `generated-squid/` | Parallel generated policy tree used exclusively by `aivory --squid` sessions |
+| `masks.list` | TSV manifest verified fail-closed by the container entrypoint at every start |
+| `masks.inodes` | Inode records tracking explicitly masked paths across parent-directory renames |
+| `readonly.missing` | Read-only config paths absent at launch (checked post-session for unexpected creation) |
+| `empty/` & `empty.file` | Verified-empty read-only bind-mount sources |
+| `logs/` | Output captured by the `make` wrapper for `aivory logs [target]` |
+| `browser/<agent>/` | Unix VNC socket (`vnc.sock`) and optional session recordings |
+| `memory/<agent>/` | Host-side persistent agent memory directories |
+| `clipboard/` | Temporary Unix socket for the image-only clipboard bridge |
+| `image.fingerprint` | Hash used to decide whether `aivory build` needs to rebuild the image |
+| `agents.stamp` | Timestamp bumped by `aivory update` to force refreshing agent CLI layers |
+
+### Profile selection
+
+Commands resolve the target profile in order:
+1. `-p <name>` / `--profile <name>`
+2. Active profile from `~/.config/aivory/active`
+3. Automatically, if only a single profile exists
+
+### Editing a profile by hand
+
+You never have to re-run `aivory config` to tweak a setting. Edit `~/.config/aivory/profiles/<name>.toml` directly with any editor:
+
+- Every command validates the TOML on load and reports exact errors if a field is invalid.
+- Runtime/policy changes apply automatically on the next launch; image-level changes (`agents`, `toolchain`, `dockerfile_snippet`) update `image.fingerprint` and rebuild automatically (or run `aivory -p <name> build`).
+- Never hand-edit derived files under `~/.local/state/aivory/<name>/` (`Dockerfile`, `compose.yml`, `compose.masks.yml`, `generated/*`): they are overwritten from the profile TOML on every run.
+
+---
+
+## Advanced TOML Options
+
+Some profile fields are intentionally kept out of the wizard UI and can be edited directly in `~/.config/aivory/profiles/<name>.toml`:
+
+- **`image` / `proxy_image`**: override the sandbox image tag or Squid proxy image (`docker.io/ubuntu/squid:latest`).
+- **`agents.<id>.version` / `agents.<id>.effort`**: pin a specific agent CLI version or initial reasoning effort.
+- **`toolchain.dockerfile_snippet`**: raw Dockerfile instructions appended after agent/toolchain layers.
+- **`services.<id>` overrides**:
+  - `image` — custom container image tag.
+  - `local_port` / `extra_ports` — remap `localhost` forwards to resolve port conflicts (e.g., running both `mariadb` and `mysql`).
+  - `user`, `password`, `env` — override default sandbox credentials or environment variables.
+  - `databases` — list of databases to create; when `postgres` lists more than one DB, `aivory` generates `generated/services/postgres-init.sh` to create each DB and load SQL files from `init_dir` (files named `<db>.<something>.sql` load in pass 2 into `<db>`).
+- **Per-repository mask rules** (inside `[[repos]]`):
+  - `mask_extra_dir_names`, `mask_extra_dirs`, `mask_extra_file_names`, `mask_extra_paths`, `mask_extra_readonly_paths`
+  - `mask_exclude_dir_names`, `mask_exclude_file_names`, `mask_exclude_readonly_paths` (`.git` can never be excluded)
+- **`features` tuning**:
+  - `session_git_max_file_mb` (default `10`): files larger than this are excluded from `session-git` baselines.
+  - `browser_port` (default `6080`), `browser_slowmo` (default `400` ms).
+
+Re-run `aivory build` after changing `Dockerfile`-affecting fields (agents, versions, toolchains, extra packages, or `dockerfile_snippet`).
+
+---
+
+## Defense-in-Depth Security Model
+
+`aivory` layers independent controls so no single mistake or agent misbehavior exposes your host or secrets:
+
+### 1. Outer rootless Podman container
+- Mapped to your host UID (`userns_mode: keep-id:uid=1000,gid=1000`), so files created in `rw` repos stay owned by you.
+- Read-only root filesystem, `cap_drop: ALL`, `no-new-privileges:true`, size-capped `tmpfs` mounts (`/tmp`, `/run`, `/var/tmp`).
+- Optional Linux cgroup limits (`mem_limit`, `cpus`, `pids_limit`).
+
+### 2. Fail-closed secret masking
+- Before launching the container, `aivory` scans every mounted repository and generates `compose.masks.yml` mounting empty read-only files/directories over secrets (and read-only bind mounts over existing agent/editor config files in `rw` repos).
+- For masked `.py` files, matching `.pyc` / `__pycache__/*.pyc` bytecode files are masked automatically too.
+- At container startup, `entrypoint.sh` verifies every entry in `masks.list` and checks that every `<repo>/.git` is empty; if anything fails, **the container refuses to start**.
+- `masks.inodes` tracks explicitly masked paths by inode so renaming a parent directory on the host keeps the target masked (with a warning).
+- `readonly.missing` records config paths (`AGENTS.md`, `.claude`, `.vscode`, etc.) that did not exist at launch; if an agent creates any of them during the session, `aivory` prints a warning on exit.
+- `aivory build` and `aivory doctor` run an embedded private-key scanner over unmasked text files and warn if anything looks suspicious.
+
+### 3. Network isolation & `--squid` override
+- **Restricted mode (default, `internet_access = false`)**:
+  - Each agent container attaches to an isolated `internal: true` network (`net_<agent>`).
+  - Only `proxy-<agent>` (Squid) bridges `net_<agent>` and `egress`, enforcing HTTPS-only `CONNECT` on port `443` to domains in `assets/proxy/allowlist.<agent>.txt` (no reverse DNS lookups).
+  - Sidecars share a separate `internal: true` network (`net_svc`) forwarded onto `127.0.0.1`/`[::1]` inside the agent container using `socat`.
+  - Agent web tools (`WebFetch`/`WebSearch`, `web_search`, `search_web`/`read_url_content`) are denied.
+- **Open-network mode (`internet_access = true`)**:
+  - Agent containers attach directly to `egress`, no `HTTP_PROXY`/`HTTPS_PROXY` env vars are injected, Squid is not started, and web tools are enabled.
+- **One-shot `aivory --squid`**:
+  - Passing `--squid` before a command (e.g., `aivory --squid`, `aivory -p myprof --squid shell`, `aivory --squid doctor`) leaves your saved profile untouched.
+  - When the profile has `internet_access = true`, `aivory` writes separate `compose.squid.yml` and `generated-squid/` artifacts, starts `proxy-<agent>`, strips `egress`, and disables both web tools and inner bubblewrap network access **for that launch only**.
+  - Running `aivory` again without `--squid` immediately restores the profile's normal open-network config.
+
+### 4. Inner bubblewrap sandbox
+Each agent receives dynamically generated policies tailored to your `[sandbox]` and `[network]` settings:
+- **Claude Code** (`generated/claude/settings.json` + `guard.py`): `sandbox.enabled`, `failIfUnavailable`, `autoAllowBashIfSandboxed`, `allowUnsandboxedCommands`, `excludedCommands` (commands allowed to bypass nested `bwrap` and run directly in Podman), `network`, and `filesystem.{allowWrite,denyRead}`.
+- **Codex** (`generated/codex/config.toml` + dynamically generated `requirements.toml`): switches between `default_permissions = "aivory"` (with `[permissions.aivory.filesystem]` and optional `[permissions.aivory.network]`) when bubblewrap is enabled, or `sandbox_mode = "danger-full-access"` when disabled. Mandatory credential denies (`~/.codex/auth.json`, `~/.aivory`) are always emitted last so custom entries cannot override them.
+- **Antigravity CLI** (`generated/agy/settings.json` + `guard.py` + `--sandbox` flag): toggles `enableTerminalSandbox` and `--sandbox`, maps `auto_allow_bash` to `toolPermission`, applies `allow_write`/`deny_read`, and enforces `allow_unsandboxed_commands` on `BypassSandbox` calls.
+
+Run `aivory doctor [agent]` at any time to verify all active guarantees dynamically from inside the container.
+
+---
+
+## Multi-Repository Workflow, Workdir & Wrappers
+
+### Workdir resolution
+
+When launching a session command (`aivory`, `shell`, `run`, `browser`), the starting directory inside the container is chosen in this order:
+1. If `-r <repo>` / `--repo <repo>` is passed: `/workspace/<repo>` (or `/workspace/<repo>/<workdir>` if that repo sets `workdir`).
+2. If your host `cwd` is inside one of the mounted repos: the matching `/workspace/<repo>/<relpath>`.
+3. If the profile has a single repo: `/workspace/<repo>/<workdir>` (or `/workspace/<repo>` if `workdir` is empty).
+4. Otherwise (multiple repos, launched from outside): `/workspace`.
+
+### Isolated `session-git`
+
+- Real `.git` directories are always masked empty and never exposed.
+- When `session_git = true`, `entrypoint.sh` maintains a separate git repository under `/home/agent/session-git/<repo>` for every **`rw`** repo (skipped for `ro` repos).
+- At each session start it resets to a single baseline commit (`session baseline ...`), excluding masked paths and files larger than `session_git_max_file_mb`.
+- The `git` wrapper in `/opt/aivory/container/bin/git` automatically detects which repo you are in (including `-C <path>`), so `git status` and `git diff` work normally with zero remotes and zero real history.
+
+### `make` log capture
+
+When `service_logs = true`, `/opt/aivory/container/bin/make` tees command output into `/var/log/aivory/<target>.log` (mounted from `~/.local/state/aivory/<profile>/logs/`). Inspect or tail logs from the host with:
+
+```bash
+aivory logs            # list available target logs
+aivory logs <target>   # follow output (ANSI escape codes stripped)
+```
+
+---
+
+## State & Persistence
+
+- **Agent home volumes**: each agent gets a persistent named Podman volume (`home_claude`, `home_codex`, `home_agy`) storing login tokens/OAuth state, CLI caches, and `session-git`.
+- **Persistent memory**: when `persistent_memory = true`, native agent memory directories are bind-mounted from `~/.local/state/aivory/<profile>/memory/<agent>/` so memories survive volume resets while staying outside all repositories.
+- **Model & effort persistence**:
+  - `entrypoint.sh` records the last profile-supplied `MODEL`/`EFFORT` in `~/.aivory/last-profile-model` and `~/.aivory/last-profile-effort`.
+  - On first launch, the profile default seeds the agent config (`~/.claude/settings.json`, `~/.codex/config.toml`, `~/.gemini/antigravity-cli/settings.json`).
+  - If you switch models inside an agent (e.g., `/model`), that selection is **preserved across restarts** even if the profile still lists the old default.
+  - If you explicitly change the model in the profile via `aivory config`, `aivory` detects the mismatch against `last-profile-model` and applies the new profile value.
+  - For `agy`, protected keys (`enableTerminalSandbox`, `toolPermission`, `permissions`, `modelProvider`) are always stripped from the saved user file and re-applied from the generated policy so tampering cannot weaken sandbox rules.
+
+---
+
+## Live Browser & Clipboard Bridge
+
+- **Live browser (`aivory browser [agent] [opts] [prompt]`)**:
+  - Starts an internal `Xvnc` display (`:99`) backed by a Unix socket inside `browser/<agent>/vnc.sock` and a separate `browser-view` container running `websockify` + `noVNC` bound strictly to `127.0.0.1:<browser_port>`.
+  - The Chromium instance launched by `mcp.sh` runs with `--no-proxy-server` and Playwright origin restrictions limited to `http(s)://localhost:*` and `http(s)://127.0.0.1:*` (plus `browser_run_code_unsafe` disabled).
+  - In restricted mode, external URLs are unreachable; in open-network mode, the browser is not isolated by Squid.
+  - Pass `--record` to save videos under `~/.local/state/aivory/<profile>/browser/<agent>/recordings/`, `--no-open` to skip opening the viewer URL, `--print` for non-interactive runs, or `--slow <ms>` to tune Playwright `slowMo`.
+- **Image-only clipboard bridge (`clipboard_images = true`)**:
+  - During interactive `agent`/`shell` sessions, `aivory` starts a host-side Unix socket bridge that serves **only image MIME types** (`wl-paste` / `xclip` wrappers inside the container), allowing `Ctrl+V` screenshot pasting without exposing text clipboard contents.

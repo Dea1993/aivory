@@ -1,0 +1,163 @@
+# aivory Wizard Guide (`aivory init` / `aivory config`)
+
+`aivory` uses a full-screen Textual TUI wizard to create and edit sandbox profiles stored at `~/.config/aivory/profiles/<name>.toml`.
+
+## Launching, Navigation & Drafts
+
+```bash
+aivory init [name]          # Create a new profile (resumes saved draft if present)
+aivory init [name] --fresh  # Discard any saved draft and start from defaults
+aivory config [name]        # Edit an existing profile (resumes edit draft if present)
+aivory config [name] --fresh
+```
+
+- When you run `aivory init` from inside a Git repository, that repository is pre-added as the initial `rw` mount.
+- Every change is automatically saved as a JSON draft under `~/.config/aivory/drafts/`.
+- **Shortcuts**:
+  - `Ctrl+S` — Validate and save the profile (jumps to **8. Summary** if there are validation errors).
+  - `Ctrl+Q` / `Esc` — Save draft and quit so you can resume later.
+  - Bottom bar buttons: **← Back**, **Next →**, **Save profile**, **Reset to defaults**, **Quit (save draft)**.
+
+---
+
+## Tab-by-Tab Reference
+
+### 1. Profile & Repos
+
+![Profile & Repos](screenshots/wizard-repos.svg)
+
+- **Profile name**: identifier for the profile (`^[a-z0-9][a-z0-9_-]{0,31}$`). Profiles are saved as `~/.config/aivory/profiles/<name>.toml` and runtime artifacts go to `~/.local/state/aivory/<name>/`.
+- **Mounted repositories**: one or more host folders mounted under `/workspace/<name>`:
+  - `rw` — writable; changes apply immediately to the host filesystem and get an isolated `session-git` baseline (if enabled).
+  - `ro` — read-only reference mount.
+  - **Toggle rw/ro** / **Remove selected** act on the highlighted table row.
+- **Add repository**:
+  - **Host path**: path on your machine (supports `~`).
+  - **Optional name**: mount name under `/workspace/` (defaults to the directory basename).
+  - **Mode**: `rw` or `ro`.
+  - **Optional workdir**: relative subfolder inside the repo to start in (no leading `/` and no `..`). Leave empty to start at the repo root (or `/workspace` in multi-repo profiles when launched outside any mounted repo). See [`aivory.md`](aivory.md#workdir-resolution) for exact resolution rules.
+
+### 2. Agents
+
+- **AI agents to install**: choose one or more of **Claude Code** (`claude`), **Codex** (`codex`), and **Antigravity CLI** (`agy`). Only selected agents are installed into the container image so builds stay small.
+- **Default agent**: agent started when running bare `aivory` without specifying `claude`, `codex`, or `agy`.
+- **Models (optional)**: initial default model for each agent (leave empty to use the CLI's own default). If you later switch models interactively inside an agent (e.g., `/model`), `aivory` remembers that choice across restarts until you explicitly change the model here via `aivory config`.
+
+### 3. Toolchain
+
+- **Toolchain presets**: select runtimes (`python`, `node`, `go`, `rust`, `php`, `java`), browser stack (`playwright`), or CLI tools (`pg-client`, `mariadb-client`, `redis-tools`, `build-essential`).
+  - Required implicit dependencies are added automatically (e.g., `node` is included whenever `claude`, `codex`, or `playwright` is enabled).
+- **Toolchain versions (optional)**: override versions for versionable toolchains (`python`, `node`, `go`, `rust`, `playwright`).
+- **Extra packages** (space- or comma-separated):
+  - `extra_apt` — Debian packages installed via `apt-get`.
+  - `extra_pip` — Python packages installed into `/opt/venv`.
+  - `extra_npm` — Global npm packages installed via `npm install -g` (when Node.js is present).
+
+### 4. Services
+
+![Services](screenshots/wizard-services.svg)
+
+- **Isolated sidecar services**: optional throw-away containers (`postgres`, `mariadb`, `mysql`, `redis`, `valkey`, `rabbitmq`, `mongodb`, `mailpit`, `minio`) running on an internal Podman network and forwarded to `localhost` inside the agent container.
+  - Default port conflicts (for example enabling both `mariadb` and `mysql` on port `3306`) are flagged immediately and can be resolved in TOML with `local_port`.
+- **Auto-select recommended DB clients**: enables the matching client toolchain (`pg-client`, `mariadb-client`, `redis-tools`) for the selected sidecars.
+- **Optional SQL init (`init_dir`)**: supported for `postgres`, `mariadb`, and `mysql`. Point to a single `.sql` file or a directory of `.sql`/`.sql.gz` files (use anonymized schema/seed data only) loaded when the database volume is first created.
+
+### 5. Features & Resources
+
+- **aivory features**:
+  - **Session Git**: isolated single-commit baseline git per `rw` repo without real commit history or remotes.
+  - **Persistent Memory**: keeps each agent's native memory directory on the host outside all repositories.
+  - **Clipboard Image Bridge**: image-only `Ctrl+V` paste from host clipboard into the container (`wl-clipboard` or `xclip`).
+  - **Live Browser (noVNC)**: enables Playwright MCP, Chromium, Xvnc, and noVNC for `aivory browser` (automatically pulls in the `playwright` toolchain).
+  - **Database & Cache CLI**: unlocks shortcut commands such as `aivory psql`, `aivory mariadb`, `aivory redis`, `aivory mongosh`.
+  - **Service Logs Capture**: wraps `make <target>` to mirror output to `~/.local/state/aivory/<name>/logs/` for `aivory logs [target]`.
+- **Container resource limits** (enforced via Podman Linux cgroups; set any field to `0` to disable that cap):
+  - **MEM** (default `4g`): maximum RAM available to the agent container.
+  - **CPUs** (default `4`): maximum CPU cores usable by the container.
+  - **PIDs** (default `512`): maximum concurrent processes/threads (protects against fork bombs).
+  - **TMP** (default `1g`): size cap for the in-memory `/tmp` `tmpfs`.
+
+### 6. Network & Sandbox
+
+![Network & Sandbox](screenshots/wizard-security.svg)
+
+#### Container network access
+
+- **Enable direct internet access** (default: **Off**):
+  - **Off (recommended)**: container joins an `internal` network with no direct route to the internet or host services. Traffic goes through a dedicated Squid proxy restricted to the agent provider's allowlist, and agent web tools (`WebFetch`/`WebSearch`, `web_search`, `search_web`) are disabled.
+  - **On**: container attaches directly to the `egress` network without Squid or proxy env vars, and agent web tools are enabled.
+  - **One-shot override**: regardless of this setting, launching with `aivory --squid` forces Squid restriction (and disables web tools and inner-sandbox networking) **for that single session only**.
+
+#### Inner bubblewrap sandbox (`bwrap` / `codex sandbox` / `agy --sandbox`)
+
+- **Enable inner bubblewrap sandbox** (default: **On**): adds a nested sandbox layer inside the Podman container. Disable only if nested bubblewrap conflicts with your workload; outer Podman isolation, read-only rootfs, secret masks, and Squid (if active) stay enforced.
+- **Auto-allow sandboxed shell commands** (default: **On**): auto-approves shell commands running inside the inner sandbox (`autoAllowBashIfSandboxed` in Claude Code; `proceed-in-sandbox` / `proceed-auto` in `agy`).
+- **Allow requests to bypass the inner sandbox with approval** (default: **On**): controls `allowUnsandboxedCommands` in Claude Code and `BypassSandbox` handling in `agy/guard.py` (`ask` when on, `deny` when off).
+- **Codex approval policy**:
+  - `on-request` — ask for approval when Codex requires it (default).
+  - `untrusted` — ask for approval for untrusted commands.
+  - `never` — disable approval prompts.
+
+#### Commands allowed to run outside bubblewrap (Claude Code only)
+
+> **Important:** These commands are **NOT blocked**. They bypass nested bubblewrap and execute directly inside the Podman container (useful for tools that conflict with `bwrap` or need localhost sockets/sidecars). Podman isolation, read-only rootfs, secret masks, and Squid (if active) still apply.
+
+- **Bypass bubblewrap for default toolchain commands** (default: **On**): includes defaults matching your enabled toolchains/services (`make`, `python`, `pytest`, `ruff`, `node`, `npm`, `npx`, `go`, `cargo`, `php`, `composer`, `java`, `mvn`, `psql`, `mariadb`, `mysql`, `redis-cli`, `valkey-cli`, `mongosh`).
+- **Common commands selector**: toggle frequently used tools (`git *`, `uv *`, `pip *`, `poetry *`, `pnpm *`, `yarn *`, `bun *`, `docker *`, `podman *`, `curl *`, `wget *`, `ssh *`, `gh *`, `terraform *`, `kubectl *`, `ansible *`).
+- **Additional commands input**: comma- or newline-separated patterns (e.g., `mycli *, gradle *`). Preset selections and custom entries are merged without duplicates.
+
+#### Extra filesystem paths inside bubblewrap
+
+- Absolute paths (space- or comma-separated) forwarded to Claude Code, Codex, and `agy`:
+  - **Extra `allowWrite` paths**: additional writable directories (e.g., `/var/cache/pip`).
+  - **Extra `denyRead` paths**: additional paths denied for reading (e.g., `/var/lib/custom`). Mandatory credential denies (`~/.aivory`, auth files) can never be overridden.
+
+#### Network inside bubblewrap
+
+These options **only apply when direct internet access is enabled** at the profile level. When launching with `aivory --squid`, they are automatically overridden and blocked for that session.
+
+- **Allow network access for commands running inside bubblewrap**: enables outbound network access for sandboxed shell commands.
+- **Allow binding to local ports inside bubblewrap**: sets `allowLocalBinding: true` (Claude Code).
+- **Allowed domains inside bubblewrap**: optional space- or comma-separated domain allowlist (e.g., `github.com *.npmjs.org`). When empty and network access is enabled, `*` is allowed.
+
+### 7. Secret Masks
+
+- **`.git` is always masked** and cannot be disabled.
+- **Default presets** (toggle individually or via **Select all presets** / **Deselect all**):
+  - **Secret directories** (case-insensitive anywhere in mounted repos): `secrets`, `secret`, `.secrets`, `.secret`, `.aws`, `.ssh`, `.gnupg`, `.kube`, `.docker`, `.codex`.
+  - **Secret file patterns**: `.env*`, `*.env`, `.envrc`, keys/certificates (`*.pem`, `*.key`, `*.p12`, `*.pfx`, `id_rsa*`, etc.), credential files (`.netrc`, `.npmrc`, `credentials*.json`, `*service-account*.json`, etc.), and DB dumps (`*.sql.gz`, `*.dump`, etc.).
+  - **Read-only protected paths** (for `rw` repos): agent/editor configs such as `.claude`, `.agents`, `.gemini`, `.cursor`, `.vscode`, `.idea`, `.githooks`, `.husky`, `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `.mcp.json`.
+- **Custom extra masks**: extra directory names, repo-relative directory paths (glob supported), file name patterns, and exact repo-relative file paths.
+
+### 8. Summary
+
+![Summary](screenshots/wizard-summary.svg)
+
+- Displays the effective configuration: profile name, agents, resolved toolchains, sidecars/forwards, network mode, bubblewrap summary, active mask counts, repositories, and the CLI commands unlocked by your choices.
+- Lists any validation errors (e.g., missing repositories, duplicate repo names, port conflicts, relative paths in `allowWrite`/`denyRead`) and enables **Save profile (Ctrl+S)** once valid.
+- After saving, build and verify the sandbox:
+  ```bash
+  aivory -p <name> build
+  aivory -p <name> doctor
+  ```
+
+---
+
+## Manual Editing (Without Re-Running the Wizard)
+
+Everything configured in `aivory init` is saved as a plain, human-readable TOML file:
+
+```text
+~/.config/aivory/profiles/<name>.toml
+```
+
+- Respects `XDG_CONFIG_HOME` (and can be overridden completely with `AIVORY_CONFIG_DIR`).
+- The default active profile name is stored in `~/.config/aivory/active`.
+- You can edit `<name>.toml` directly in any text editor instead of running `aivory config`:
+  - `aivory` validates the TOML automatically every time it loads the profile.
+  - **Runtime & policy edits** (repositories, secret masks, network, bubblewrap sandbox, sidecars, features, resource limits) take effect automatically on the next `aivory` launch.
+  - **Image-level edits** (agents, versions, toolchains, `extra_apt` / `extra_pip` / `extra_npm`, `dockerfile_snippet`) change the image fingerprint and automatically trigger a rebuild on launch (or explicitly via `aivory -p <name> build`).
+  - See [`aivory.md`](aivory.md#advanced-toml-options) for extra TOML fields not exposed in the wizard.
+
+> **Tip:** Edit `~/.config/aivory/profiles/<name>.toml` — **do not** hand-edit files under `~/.local/state/aivory/<name>/` (`Dockerfile`, `compose.yml`, `compose.masks.yml`, `generated/*`), because they are regenerated automatically from the profile TOML on every launch.
+
