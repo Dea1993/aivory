@@ -64,8 +64,13 @@ aivory config [name] --fresh
 
 ### 5. Features & Resources
 
+- **Git mode inside container** (`features.git_mode`):
+  - **`session` (default)**: real `.git` stays masked empty; each `rw` repo gets an isolated single-commit baseline `session-git` with no remotes.
+  - **`log-only`**: real `.git` stays masked empty; `aivory` generates a read-only snapshot of commit metadata (hash, date, author, message — up to `features.git_log_limit`, default `200`). `git log` works transparently while `git show`, `git diff`, patch/stat flags, and writes are blocked.
+  - **`host-ro`**: mounts real `.git` read-only (`log`, `diff`, `blame`, `status` work with `GIT_OPTIONAL_LOCKS=0`; commits/resets are blocked).
+  - **`host-rw`**: exposes real `.git` writable on `rw` repos while keeping `.git/hooks` read-only (`ro` repos stay read-only).
+  - **`none`**: masks `.git` empty and blocks the `git` command completely inside the container (`git_mode=none`).
 - **aivory features**:
-  - **Session Git**: isolated single-commit baseline git per `rw` repo without real commit history or remotes.
   - **Persistent Memory**: keeps each agent's native memory directory on the host outside all repositories.
   - **Clipboard Image Bridge**: image-only `Ctrl+V` paste from host clipboard into the container (`wl-clipboard` or `xclip`).
   - **Live Browser (noVNC)**: enables Playwright MCP, Chromium, Xvnc, and noVNC for `aivory browser` (automatically pulls in the `playwright` toolchain).
@@ -122,7 +127,7 @@ These options **only apply when direct internet access is enabled** at the profi
 
 ### 7. Secret Masks
 
-- **`.git` is always masked** and cannot be disabled.
+- **`.git` handling is controlled by Git mode in Tab 5** (`session`/`log-only`/`none` mask `.git` empty, `host-ro` mounts `.git` read-only, `host-rw` keeps `.git/hooks` read-only).
 - **Default presets** (toggle individually or via **Select all presets** / **Deselect all**):
   - **Secret directories** (case-insensitive anywhere in mounted repos): `secrets`, `secret`, `.secrets`, `.secret`, `.aws`, `.ssh`, `.gnupg`, `.kube`, `.docker`, `.codex`.
   - **Secret file patterns**: `.env*`, `*.env`, `.envrc`, keys/certificates (`*.pem`, `*.key`, `*.p12`, `*.pfx`, `id_rsa*`, etc.), credential files (`.netrc`, `.npmrc`, `credentials*.json`, `*service-account*.json`, etc.), and DB dumps (`*.sql.gz`, `*.dump`, etc.).

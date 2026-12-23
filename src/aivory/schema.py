@@ -21,6 +21,7 @@ from .catalog import (
 PROFILE_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 REPO_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 VALID_APPROVAL_POLICIES = ("on-request", "untrusted", "never")
+VALID_GIT_MODES = ("session", "log-only", "host-ro", "host-rw", "none")
 
 
 class ValidationError(ValueError):
@@ -108,8 +109,10 @@ class ResourcesConfig:
 
 @dataclass
 class FeaturesConfig:
+    git_mode: str = "session"  # "session" | "log-only" | "host-ro" | "host-rw" | "none"
     session_git: bool = True
     session_git_max_file_mb: int = 10
+    git_log_limit: int = 200
     persistent_memory: bool = True
     clipboard_images: bool = True
     browser_live: bool = False
@@ -117,6 +120,12 @@ class FeaturesConfig:
     browser_slowmo: int = 400
     db_cli: bool = True
     service_logs: bool = True
+
+    def __post_init__(self) -> None:
+        if self.git_mode == "session" and not self.session_git:
+            self.git_mode = "none"
+        else:
+            self.session_git = self.git_mode == "session"
 
 
 @dataclass
@@ -199,6 +208,11 @@ class Profile:
     def effective_image(self) -> str:
         return self.image or f"localhost/aivory-{self.name}:latest"
 
+    def effective_git_mode(self) -> str:
+        if self.features.git_mode != "session":
+            return self.features.git_mode
+        return "session" if self.features.session_git else "none"
+
     def effective_toolchains(self) -> list[str]:
         requested: list[str] = []
         for aid in self.enabled_agents():
@@ -257,9 +271,20 @@ class Profile:
             file_names = _exclude(file_names, repo.mask_exclude_file_names, ci=True)
             readonly_paths = _exclude(readonly_paths, repo.mask_exclude_readonly_paths, ci=False)
 
-        # Safety invariant: real .git directory can never be excluded.
-        if not any(d.lower() == ".git" for d in dir_names):
-            dir_names.insert(0, ".git")
+        gmode = self.effective_git_mode()
+        if gmode in ("session", "log-only", "none"):
+            # Safety invariant: real .git directory stays masked when hidden/isolated.
+            if not any(d.lower() == ".git" for d in dir_names):
+                dir_names.insert(0, ".git")
+        elif gmode == "host-ro":
+            dir_names = [d for d in dir_names if d.lower() != ".git"]
+            if ".git" not in readonly_paths:
+                readonly_paths.append(".git")
+        elif gmode == "host-rw":
+            dir_names = [d for d in dir_names if d.lower() != ".git"]
+            readonly_paths = [p for p in readonly_paths if p != ".git"]
+            if ".git/hooks" not in readonly_paths:
+                readonly_paths.append(".git/hooks")
 
         return {
             "dir_names": dir_names,
@@ -367,8 +392,15 @@ class Profile:
 
         if self.resources.pids_limit < 0:
             errors.append("resources.pids_limit must be >= 0.")
+        if self.features.git_mode not in VALID_GIT_MODES:
+            allowed_git = ", ".join(VALID_GIT_MODES)
+            errors.append(
+                f"features.git_mode '{self.features.git_mode}' must be one of: {allowed_git}."
+            )
         if self.features.session_git_max_file_mb < 1:
             errors.append("features.session_git_max_file_mb must be >= 1.")
+        if self.features.git_log_limit < 1:
+            errors.append("features.git_log_limit must be >= 1.")
         if not (1 <= self.features.browser_port <= 65535):
             errors.append("features.browser_port must be between 1 and 65535.")
         if self.features.browser_slowmo < 0:
@@ -562,12 +594,15 @@ def profile_to_toml(profile: Profile) -> str:
         ],
     )
 
+    eff_git_mode = profile.effective_git_mode()
     _emit_table(
         lines,
         "features",
         [
-            ("session_git", profile.features.session_git),
+            ("git_mode", eff_git_mode),
+            ("session_git", eff_git_mode == "session"),
             ("session_git_max_file_mb", profile.features.session_git_max_file_mb),
+            ("git_log_limit", profile.features.git_log_limit),
             ("persistent_memory", profile.features.persistent_memory),
             ("clipboard_images", profile.features.clipboard_images),
             ("browser_live", profile.features.browser_live),
@@ -688,9 +723,17 @@ def profile_from_toml(text: str) -> Profile:
     )
 
     raw_feat = raw.get("features", {})
+    if "git_mode" in raw_feat:
+        parsed_git_mode = str(raw_feat.get("git_mode", "session"))
+        parsed_session_git = parsed_git_mode == "session"
+    else:
+        parsed_session_git = bool(raw_feat.get("session_git", True))
+        parsed_git_mode = "session" if parsed_session_git else "none"
     features = FeaturesConfig(
-        session_git=bool(raw_feat.get("session_git", True)),
+        git_mode=parsed_git_mode,
+        session_git=parsed_session_git,
         session_git_max_file_mb=int(raw_feat.get("session_git_max_file_mb", 10)),
+        git_log_limit=int(raw_feat.get("git_log_limit", 200)),
         persistent_memory=bool(raw_feat.get("persistent_memory", True)),
         clipboard_images=bool(raw_feat.get("clipboard_images", True)),
         browser_live=bool(raw_feat.get("browser_live", False)),

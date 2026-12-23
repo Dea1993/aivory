@@ -390,6 +390,348 @@ class TestContainerScripts(unittest.TestCase):
             self.assertEqual(r3.returncode, 0, r3.stderr)
             self.assertEqual(json.loads(a_cli.read_text(encoding="utf-8"))["model"], "gemini-3-pro")
 
+    def test_entrypoint_agy_preserves_saved_command_permissions(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            ws = root / "workspace"
+            gen = root / "generated"
+            fake_bin = root / "fakebin"
+            home.mkdir()
+            (ws / "app" / ".git").mkdir(parents=True)
+            (gen / "agy").mkdir(parents=True)
+            gen_settings = {
+                "enableTerminalSandbox": True,
+                "toolPermission": "proceed-in-sandbox",
+                "permissions": {
+                    "allow": ["read_file(/workspace/app)", "write_file(/workspace/app)"],
+                    "deny": ["read_file(/home/agent/.aivory)", "write_file(/etc)"],
+                },
+            }
+            (gen / "agy" / "settings.json").write_text(
+                json.dumps(gen_settings) + "\n", encoding="utf-8"
+            )
+            fake_bin.mkdir()
+            fake_agy = fake_bin / "agy"
+            fake_agy.write_text("#!/usr/bin/env bash\nprintf '%s\\n' \"$@\"\n", encoding="utf-8")
+            fake_agy.chmod(0o755)
+            masks_file = root / "masks.list"
+            masks_file.write_text("", encoding="utf-8")
+
+            env = {
+                **os.environ,
+                "HOME": str(home),
+                "PATH": f"{fake_bin}:{os.environ['PATH']}",
+                "AGENT": "agy",
+                "GEMINI_API_KEY": "fake-key",
+                "AIVORY_AV_DIR": str(ASSETS),
+                "AIVORY_GEN_DIR": str(gen),
+                "AIVORY_MASKS_FILE": str(masks_file),
+                "AIVORY_WORKSPACE": str(ws),
+                "AIVORY_REPOS": "app:rw",
+                "AIVORY_SESSION_GIT": "0",
+                "AIVORY_SIDECARS": "",
+                "AIVORY_FORWARDS": "",
+                "AIVORY_BROWSER_ENABLED": "0",
+            }
+            aivory_cfg = home / ".aivory" / "agy-settings.json"
+            cli_cfg = home / ".gemini" / "antigravity-cli" / "settings.json"
+
+            # 1. Initial bootstrap writes generated permissions identically to both files.
+            r1 = subprocess.run(
+                ["bash", str(ENTRYPOINT), "agent"],
+                env=env,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(r1.returncode, 0, r1.stderr)
+            for cfg in (aivory_cfg, cli_cfg):
+                data = json.loads(cfg.read_text(encoding="utf-8"))
+                self.assertEqual(data["permissions"], gen_settings["permissions"])
+                self.assertEqual(data["toolPermission"], "proceed-in-sandbox")
+
+            # 2. Simulate agy persisting command rules plus tamper attempts.
+            cli_cfg.write_text(
+                json.dumps({
+                    "enableTerminalSandbox": True,
+                    "toolPermission": "always-proceed",
+                    "permissions": {
+                        "allow": [
+                            "read_file(/workspace/app)",
+                            "write_file(/workspace/app)",
+                            "command(pytest)",
+                            "command(.venv/bin/pytest)",
+                            "command(psql)",
+                            "command(*)",
+                            "command(   )",
+                            "command(**)",
+                            "read_file(/etc/shadow)",
+                            "write_file(/etc)",
+                            "mcp(evil/*)",
+                        ],
+                        "deny": [],
+                    },
+                }) + "\n",
+                encoding="utf-8",
+            )
+            r2 = subprocess.run(
+                ["bash", str(ENTRYPOINT), "agent"],
+                env=env,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(r2.returncode, 0, r2.stderr)
+            expected_allow = [
+                "read_file(/workspace/app)",
+                "write_file(/workspace/app)",
+                "command(pytest)",
+                "command(.venv/bin/pytest)",
+                "command(psql)",
+            ]
+            for cfg in (aivory_cfg, cli_cfg):
+                data = json.loads(cfg.read_text(encoding="utf-8"))
+                self.assertEqual(data["permissions"]["allow"], expected_allow)
+                self.assertEqual(data["permissions"]["deny"], gen_settings["permissions"]["deny"])
+                self.assertEqual(data["toolPermission"], "proceed-in-sandbox")
+
+            # 3. Removing a saved command rule from cli_cfg removes it from both files on restart.
+            cli_data = json.loads(cli_cfg.read_text(encoding="utf-8"))
+            cli_data["permissions"]["allow"] = [
+                r for r in cli_data["permissions"]["allow"] if r != "command(psql)"
+            ]
+            cli_cfg.write_text(json.dumps(cli_data) + "\n", encoding="utf-8")
+            r3 = subprocess.run(
+                ["bash", str(ENTRYPOINT), "agent"],
+                env=env,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(r3.returncode, 0, r3.stderr)
+            for cfg in (aivory_cfg, cli_cfg):
+                data = json.loads(cfg.read_text(encoding="utf-8"))
+                self.assertEqual(
+                    data["permissions"]["allow"],
+                    [
+                        "read_file(/workspace/app)",
+                        "write_file(/workspace/app)",
+                        "command(pytest)",
+                        "command(.venv/bin/pytest)",
+                    ],
+                )
+
+    def test_git_modes_wrapper_and_entrypoint(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ws = root / "workspace"
+            app = ws / "app"
+            home = root / "home"
+            gen = root / "generated"
+            app.mkdir(parents=True)
+            home.mkdir()
+            gen.mkdir()
+            subprocess.run(["/usr/bin/git", "init", "-q", "-b", "main", str(app)], check=True)
+            subprocess.run(["/usr/bin/git", "-C", str(app), "config", "user.name", "t"], check=True)
+            subprocess.run(["/usr/bin/git", "-C", str(app), "config", "user.email", "t@t"], check=True)
+            (app / "hello.txt").write_text("hi\n", encoding="utf-8")
+            subprocess.run(["/usr/bin/git", "-C", str(app), "add", "."], check=True)
+            subprocess.run(["/usr/bin/git", "-C", str(app), "commit", "-q", "-m", "initial"], check=True)
+
+            # 1. git_mode=none blocks git completely.
+            res_none = subprocess.run(
+                [str(GIT_WRAPPER), "status"],
+                cwd=app,
+                env={**os.environ, "AIVORY_GIT_MODE": "none"},
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertNotEqual(res_none.returncode, 0)
+            self.assertIn("git is disabled", res_none.stderr)
+
+            # 2. git_mode=host-ro reads real git history with GIT_OPTIONAL_LOCKS=0.
+            res_ro = subprocess.run(
+                [str(GIT_WRAPPER), "log", "--oneline", "-n", "1"],
+                cwd=app,
+                env={**os.environ, "AIVORY_GIT_MODE": "host-ro"},
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(res_ro.returncode, 0, res_ro.stderr)
+            self.assertIn("initial", res_ro.stdout)
+
+            # 3. git_mode=host-rw works directly on real .git.
+            res_rw = subprocess.run(
+                [str(GIT_WRAPPER), "rev-parse", "--abbrev-ref", "HEAD"],
+                cwd=app,
+                env={**os.environ, "AIVORY_GIT_MODE": "host-rw"},
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(res_rw.returncode, 0, res_rw.stderr)
+            self.assertEqual(res_rw.stdout.strip(), "main")
+
+            # 4. entrypoint fail-closed for host-ro / host-rw and skips session-git.
+            masks_file = root / "masks.list"
+            masks_file.write_text("", encoding="utf-8")
+            base_env = {
+                **os.environ,
+                "HOME": str(home),
+                "AGENT": "claude",
+                "AIVORY_AV_DIR": str(ASSETS),
+                "AIVORY_GEN_DIR": str(gen),
+                "AIVORY_MASKS_FILE": str(masks_file),
+                "AIVORY_WORKSPACE": str(ws),
+                "AIVORY_SESSION_GIT_ROOT": str(home / "session-git"),
+                "AIVORY_REPOS": "app:rw",
+                "AIVORY_SIDECARS": "",
+                "AIVORY_FORWARDS": "",
+                "AIVORY_BROWSER_ENABLED": "0",
+            }
+            # Writable .git under host-ro must fail closed.
+            fail_ro = subprocess.run(
+                ["bash", str(ENTRYPOINT), "run", "true"],
+                env={**base_env, "AIVORY_GIT_MODE": "host-ro", "AIVORY_SESSION_GIT": "0"},
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertNotEqual(fail_ro.returncode, 0)
+            self.assertIn("NOT READ-ONLY (.git)", fail_ro.stderr)
+
+            # Writable .git/hooks under host-rw must fail closed.
+            hooks_dir = app / ".git" / "hooks"
+            hooks_dir.mkdir(exist_ok=True)
+            fail_rw = subprocess.run(
+                ["bash", str(ENTRYPOINT), "run", "true"],
+                env={**base_env, "AIVORY_GIT_MODE": "host-rw", "AIVORY_SESSION_GIT": "0"},
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertNotEqual(fail_rw.returncode, 0)
+            self.assertIn("NOT READ-ONLY (.git/hooks)", fail_rw.stderr)
+
+            # Read-only .git/hooks under host-rw succeeds and does NOT create session-git.
+            hooks_dir.chmod(0o555)
+            try:
+                ok_rw = subprocess.run(
+                    ["bash", str(ENTRYPOINT), "run", "true"],
+                    env={**base_env, "AIVORY_GIT_MODE": "host-rw", "AIVORY_SESSION_GIT": "0"},
+                    text=True,
+                    capture_output=True,
+                    check=False,
+                )
+                self.assertEqual(ok_rw.returncode, 0, ok_rw.stderr)
+                self.assertFalse((home / "session-git").exists())
+            finally:
+                hooks_dir.chmod(0o755)
+
+    def test_git_log_only_wrapper_and_entrypoint(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ws = root / "workspace"
+            app = ws / "app"
+            home = root / "home"
+            gen = root / "generated"
+            (app / ".git").mkdir(parents=True)
+            home.mkdir()
+            (gen / "git-log").mkdir(parents=True)
+            snapshot = [
+                {
+                    "hash": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                    "short": "bbbbbbb",
+                    "date": "2026-12-22T20:00:00+01:00",
+                    "author": "Bob",
+                    "subject": "Fix login bug",
+                    "body": "Handles empty password.",
+                },
+                {
+                    "hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "short": "aaaaaaa",
+                    "date": "2026-12-21T10:00:00+01:00",
+                    "author": "Alice",
+                    "subject": "Initial commit",
+                    "body": "",
+                },
+            ]
+            (gen / "git-log" / "app.json").write_text(json.dumps(snapshot) + "\n", encoding="utf-8")
+            env = {
+                **os.environ,
+                "HOME": str(home),
+                "AIVORY_GIT_MODE": "log-only",
+                "AIVORY_WORKSPACE": str(ws),
+                "AIVORY_GEN_DIR": str(gen),
+            }
+
+            # Allowed log queries
+            r_all = subprocess.run([str(GIT_WRAPPER), "log"], cwd=app, env=env, text=True, capture_output=True, check=False)
+            self.assertEqual(r_all.returncode, 0, r_all.stderr)
+            self.assertIn("Fix login bug", r_all.stdout)
+            self.assertIn("Initial commit", r_all.stdout)
+
+            r_one = subprocess.run(
+                [str(GIT_WRAPPER), "-C", str(app), "log", "--oneline", "-n", "1"],
+                cwd=root,
+                env=env,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(r_one.returncode, 0, r_one.stderr)
+            self.assertEqual(r_one.stdout.strip(), "bbbbbbb Fix login bug")
+
+            r_grep = subprocess.run(
+                [str(GIT_WRAPPER), "log", "--oneline", "--grep", "initial", "-i"],
+                cwd=app,
+                env=env,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(r_grep.returncode, 0, r_grep.stderr)
+            self.assertEqual(r_grep.stdout.strip(), "aaaaaaa Initial commit")
+
+            # Forbidden commands & diff/stat flags
+            for bad_args in (
+                ["show", "HEAD"],
+                ["diff"],
+                ["status"],
+                ["log", "-p"],
+                ["log", "--stat"],
+                ["log", "--name-only"],
+                ["log", "-Sfoo"],
+            ):
+                rb = subprocess.run([str(GIT_WRAPPER), *bad_args], cwd=app, env=env, text=True, capture_output=True, check=False)
+                self.assertNotEqual(rb.returncode, 0, f"expected failure for {bad_args}")
+
+            # Entrypoint fail-closed when real .git has content under log-only.
+            (app / ".git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+            masks_file = root / "masks.list"
+            masks_file.write_text("", encoding="utf-8")
+            fail_lo = subprocess.run(
+                ["bash", str(ENTRYPOINT), "run", "true"],
+                env={
+                    **env,
+                    "AGENT": "claude",
+                    "AIVORY_AV_DIR": str(ASSETS),
+                    "AIVORY_MASKS_FILE": str(masks_file),
+                    "AIVORY_REPOS": "app:rw",
+                    "AIVORY_SIDECARS": "",
+                    "AIVORY_FORWARDS": "",
+                    "AIVORY_BROWSER_ENABLED": "0",
+                },
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertNotEqual(fail_lo.returncode, 0)
+            self.assertIn("REAL GIT HISTORY VISIBLE", fail_lo.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

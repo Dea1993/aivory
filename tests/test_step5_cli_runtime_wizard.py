@@ -161,7 +161,8 @@ class TestWizardLogic(unittest.TestCase):
             extra_npm="",
             selected_services=["postgres", "redis"],
             service_init_dirs={"postgres": "/tmp/init"},
-            selected_features=["session_git", "browser_live", "db_cli", "service_logs"],
+            selected_features=["browser_live", "db_cli", "service_logs"],
+            git_mode="host-ro",
             use_default_preset=True,
             extra_dir_names="vault",
             extra_file_names="*.tok",
@@ -187,6 +188,7 @@ class TestWizardLogic(unittest.TestCase):
             sandbox_allow_local_binding=True,
         )
         self.assertEqual(p.validate(), [])
+        self.assertEqual(p.effective_git_mode(), "host-ro")
         self.assertEqual(p.sandbox.excluded_commands, ["uv *", "docker *", "mycli *"])
         cmds = dict(available_commands_for_profile(p))
         self.assertIn("aivory claude", cmds)
@@ -274,6 +276,14 @@ class TestWizardLogic(unittest.TestCase):
                 self.assertEqual(reset_calls, [True])
                 self.assertEqual(tabs.active, "tab-repos")
 
+                # Select log-only Git mode on Tab 5.
+                tabs.active = "tab-features"
+                await pilot.pause()
+                from textual.widgets import Select
+
+                app.query_one("#sel-git-mode", Select).value = "log-only"
+                await pilot.pause()
+
                 # Switch to security tab and customize network + inner sandbox.
                 tabs.active = "tab-security"
                 await pilot.pause()
@@ -299,6 +309,7 @@ class TestWizardLogic(unittest.TestCase):
                 await pilot.pause()
             self.assertIsNotNone(app.return_value)
             self.assertEqual(app.return_value.name, "tui-demo")
+            self.assertEqual(app.return_value.effective_git_mode(), "log-only")
             self.assertTrue(app.return_value.network.internet_access)
             self.assertFalse(app.return_value.sandbox.enabled)
             self.assertEqual(app.return_value.sandbox.excluded_commands, ["git *", "uv *", "mycli *"])

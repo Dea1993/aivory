@@ -15,6 +15,7 @@ from .catalog import (
 )
 from .schema import (
     VALID_APPROVAL_POLICIES,
+    VALID_GIT_MODES,
     AgentConfig,
     FeaturesConfig,
     MaskConfig,
@@ -173,6 +174,7 @@ def default_wizard_state(
             sid: "" for sid, spec in SERVICES.items() if spec.supports_init_dir
         },
         "selected_features": [fid for fid, spec in FEATURES.items() if spec.default_enabled],
+        "git_mode": "session",
         "use_default_preset": True,
         "selected_mask_dirs": list(PRESET_MASK_DIRS),
         "selected_mask_files": list(PRESET_MASK_FILES),
@@ -254,6 +256,7 @@ def profile_to_wizard_state(profile: Profile, *, active_tab: str = "tab-repos") 
         "selected_features": [
             fid for fid in FEATURES if getattr(profile.features, fid, False)
         ],
+        "git_mode": profile.effective_git_mode(),
         "use_default_preset": profile.masks.use_default_preset,
         "selected_mask_dirs": sel_mask_dirs,
         "selected_mask_files": sel_mask_files,
@@ -319,6 +322,7 @@ def build_profile_from_wizard_state(
     selected_mask_dirs: list[str] | None = None,
     selected_mask_files: list[str] | None = None,
     selected_readonly_paths: list[str] | None = None,
+    git_mode: str | None = None,
     internet_access: bool = False,
     sandbox_enabled: bool = True,
     sandbox_auto_allow_bash: bool = True,
@@ -369,9 +373,16 @@ def build_profile_from_wizard_state(
             )
 
     prev_feat = existing.features if existing else FeaturesConfig()
+    eff_git_mode = (
+        git_mode.strip()
+        if git_mode is not None
+        else ("session" if "session_git" in selected_features else "none")
+    )
     features = FeaturesConfig(
-        session_git=("session_git" in selected_features),
+        git_mode=eff_git_mode,
+        session_git=(eff_git_mode == "session"),
         session_git_max_file_mb=prev_feat.session_git_max_file_mb,
+        git_log_limit=prev_feat.git_log_limit,
         persistent_memory=("persistent_memory" in selected_features),
         clipboard_images=("clipboard_images" in selected_features),
         browser_live=("browser_live" in selected_features),
@@ -556,6 +567,7 @@ def wizard_state_to_profile(
         selected_mask_dirs=list(raw_sel_d) if isinstance(raw_sel_d, list) else None,
         selected_mask_files=list(raw_sel_f) if isinstance(raw_sel_f, list) else None,
         selected_readonly_paths=list(raw_sel_r) if isinstance(raw_sel_r, list) else None,
+        git_mode=str(state["git_mode"]) if "git_mode" in state else None,
         mem_limit=str(state.get("mem_limit", "4g")),
         cpus=str(state.get("cpus", "4")),
         pids_limit=str(state.get("pids_limit", "512")),
@@ -642,6 +654,7 @@ def create_wizard_app(
         .err-box { color: $error; margin: 1 0; }
         .ok-box { color: $success; margin: 1 0; }
         #tabs { height: 1fr; }
+        #sel-git-mode { width: 1fr; margin: 0 0 1 0; }
         #nav-bar { height: auto; padding: 0 1; }
         #nav-bar Button { margin-right: 1; }
         SelectionList { height: auto; max-height: 12; margin: 0 0 1 0; }
@@ -827,6 +840,24 @@ def create_wizard_app(
 
                 with TabPane("5. Features & Resources", id="tab-features"):
                     with VerticalScroll():
+                        yield Label("Git mode inside container", classes="section-title")
+                        yield Label(
+                            "Choose whether to isolate git with a fresh empty baseline, mount the real .git "
+                            "(read-only or writable), or disable git completely.",
+                            classes="hint",
+                        )
+                        gm_val = str(st.get("git_mode", "session"))
+                        yield Select(
+                            [
+                                ("session — isolated empty baseline git (default, real .git hidden)", "session"),
+                                ("log-only — real .git hidden; read-only git log snapshot (no diffs/show)", "log-only"),
+                                ("host-ro — real .git read-only (log/diff/blame, no commits/resets)", "host-ro"),
+                                ("host-rw — real .git writable on rw repos (.git/hooks read-only)", "host-rw"),
+                                ("none — hide .git and disable git completely inside container", "none"),
+                            ],
+                            value=(gm_val if gm_val in VALID_GIT_MODES else "session"),
+                            id="sel-git-mode",
+                        )
                         yield Label("aivory features to enable", classes="section-title")
                         yield Label(
                             "Toggle session isolation helpers, persistent memory, clipboard bridge, live browser, and logs.",
@@ -1024,7 +1055,8 @@ def create_wizard_app(
 
                         yield Label("Default secret masking presets", classes="section-title")
                         yield Label(
-                            ".git is always masked and cannot be disabled. Masked paths appear as empty read-only files/directories.",
+                            ".git handling is controlled by Git mode in Tab 5 (Features & Resources). "
+                            "Masked paths appear as empty read-only files/directories.",
                             classes="hint",
                         )
                         with Horizontal(classes="row"):
@@ -1132,6 +1164,11 @@ def create_wizard_app(
                     if spec.supports_init_dir
                 },
                 "selected_features": list(self.query_one("#list-features", SelectionList).selected),
+                "git_mode": (
+                    str(self.query_one("#sel-git-mode", Select).value)
+                    if self.query_one("#sel-git-mode", Select).value is not None
+                    else "session"
+                ),
                 "selected_mask_dirs": list(self.query_one("#list-mask-dirs", SelectionList).selected),
                 "selected_mask_files": list(self.query_one("#list-mask-files", SelectionList).selected),
                 "selected_readonly_paths": list(self.query_one("#list-mask-ro", SelectionList).selected),
@@ -1218,6 +1255,7 @@ def create_wizard_app(
                     self.query_one(f"#inp-init-{sid}", Input).value = ""
 
                 _reset_list("#list-features", fresh["selected_features"])
+                self.query_one("#sel-git-mode", Select).value = fresh["git_mode"]
                 _reset_list("#list-mask-dirs", fresh["selected_mask_dirs"])
                 _reset_list("#list-mask-files", fresh["selected_mask_files"])
                 _reset_list("#list-mask-ro", fresh["selected_readonly_paths"])
@@ -1264,6 +1302,7 @@ def create_wizard_app(
                 f"Effective toolchains: {', '.join(p.effective_toolchains())}",
                 f"Services: {', '.join(p.enabled_services()) or 'none'}",
                 f"Forwards: {', '.join(p.effective_forwards()) or 'none'}",
+                f"Git mode: {p.effective_git_mode()}",
                 (
                     "Network: direct internet access (use `aivory --squid` to restrict one session)"
                     if p.network.internet_access

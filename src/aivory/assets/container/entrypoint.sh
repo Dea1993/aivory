@@ -48,14 +48,32 @@ while IFS=$'\t' read -r kind path; do
   esac
 done < "$MASKS"
 
-# Real .git directories must never expose content in any mounted repo.
+git_mode="${AIVORY_GIT_MODE:-}"
+if [ -z "$git_mode" ]; then
+  if [ "${AIVORY_SESSION_GIT:-1}" = "1" ]; then git_mode="session"; else git_mode="none"; fi
+fi
+
+# Verify .git protection matches configured git_mode.
 for entry in ${AIVORY_REPOS:-}; do
   rname="${entry%%:*}"
   [ -n "$rname" ] || continue
-  if [ -d "$WORKSPACE/$rname/.git" ] && [ -n "$(ls -A "$WORKSPACE/$rname/.git" 2>/dev/null)" ]; then
-    say "REAL GIT HISTORY VISIBLE: $WORKSPACE/$rname/.git"
-    bad=1
-  fi
+  case "$git_mode" in
+    session|log-only|none)
+      if [ -d "$WORKSPACE/$rname/.git" ] && [ -n "$(ls -A "$WORKSPACE/$rname/.git" 2>/dev/null)" ]; then
+        say "REAL GIT HISTORY VISIBLE: $WORKSPACE/$rname/.git"
+        bad=1
+      fi ;;
+    host-ro)
+      if [ -d "$WORKSPACE/$rname/.git" ] && [ -w "$WORKSPACE/$rname/.git" ]; then
+        say "NOT READ-ONLY (.git): $WORKSPACE/$rname/.git"
+        bad=1
+      fi ;;
+    host-rw)
+      if [ -d "$WORKSPACE/$rname/.git/hooks" ] && [ -w "$WORKSPACE/$rname/.git/hooks" ]; then
+        say "NOT READ-ONLY (.git/hooks): $WORKSPACE/$rname/.git/hooks"
+        bad=1
+      fi ;;
+  esac
 done
 if [ "$bad" -ne 0 ]; then
   say "ERROR: the sandbox mounts are not as expected, refusing to start."
@@ -235,6 +253,28 @@ merged = {}
 for _, _, d in candidates:
     merged.update(d)
 
+def extract_saved_command_allows(cfg: dict) -> list[str]:
+    perms = cfg.get("permissions")
+    if not isinstance(perms, dict):
+        return []
+    raw_allow = perms.get("allow")
+    if not isinstance(raw_allow, list):
+        return []
+    kept: list[str] = []
+    for item in raw_allow:
+        if not isinstance(item, str):
+            continue
+        if not (item.startswith("command(") and item.endswith(")")):
+            continue
+        inner = item[len("command("):-1].strip()
+        if not inner or set(inner) <= {"*"}:
+            continue
+        if item not in kept:
+            kept.append(item)
+    return kept
+
+saved_cmd_allows = extract_saved_command_allows(merged)
+
 for protected in ("enableTerminalSandbox", "toolPermission", "permissions", "modelProvider"):
     merged.pop(protected, None)
 
@@ -255,6 +295,16 @@ resolve_key("effort", env_effort, last_effort_path)
 
 gen_data = json.loads(gen_path.read_text(encoding="utf-8"))
 merged.update(gen_data)
+if saved_cmd_allows:
+    base_perms = merged.get("permissions")
+    perms = dict(base_perms) if isinstance(base_perms, dict) else {}
+    raw_gen_allow = perms.get("allow")
+    allow_list = list(raw_gen_allow) if isinstance(raw_gen_allow, list) else []
+    for rule in saved_cmd_allows:
+        if rule not in allow_list:
+            allow_list.append(rule)
+    perms["allow"] = allow_list
+    merged["permissions"] = perms
 if os.environ.get("GEMINI_API_KEY"):
     merged["modelProvider"] = "gemini"
 
@@ -382,7 +432,7 @@ session_git_repo() {
 }
 
 session_git_all() {
-  [ "${AIVORY_SESSION_GIT:-1}" = "1" ] || return 0
+  [ "$git_mode" = "session" ] || return 0
   [ -n "${AIVORY_REPOS:-}" ] || return 0
   mkdir -p "$SESSION_GIT_ROOT"
   exec 9>>"$HOME/.aivory/session-git.lock"

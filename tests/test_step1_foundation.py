@@ -341,6 +341,68 @@ mode = "rw"
         self.assertEqual(squid_prof.sandbox.allow_write, open_prof.sandbox.allow_write)
         self.assertEqual(squid_prof.sandbox.excluded_commands, open_prof.sandbox.excluded_commands)
 
+    def test_git_modes_toml_validation_and_masks(self) -> None:
+        # Legacy session_git = false maps cleanly to git_mode = "none"
+        legacy_no_git = """
+name = "nogit"
+default_agent = "claude"
+
+[[repos]]
+path = "/tmp/app"
+name = "app"
+mode = "rw"
+
+[features]
+session_git = false
+"""
+        parsed = profile_from_toml(legacy_no_git)
+        parsed.check()
+        self.assertEqual(parsed.effective_git_mode(), "none")
+        self.assertFalse(parsed.features.session_git)
+
+        # Invalid git_mode rejected
+        bad = default_profile("badgit", repos=[RepoConfig(path="/tmp/app", name="app")])
+        bad.features.git_mode = "mirror"
+        self.assertTrue(any("git_mode" in e for e in bad.validate()))
+
+        # Effective masks differ per git_mode
+        p_sess = default_profile("gsess", repos=[RepoConfig(path="/tmp/app", name="app")])
+        p_sess.features.git_mode = "session"
+        m_sess = p_sess.effective_masks()
+        self.assertIn(".git", m_sess["dir_names"])
+
+        p_ro = default_profile("gro", repos=[RepoConfig(path="/tmp/app", name="app")])
+        p_ro.features.git_mode = "host-ro"
+        m_ro = p_ro.effective_masks()
+        self.assertNotIn(".git", m_ro["dir_names"])
+        self.assertIn(".git", m_ro["readonly_paths"])
+        self.assertEqual(profile_from_toml(profile_to_toml(p_ro)).effective_git_mode(), "host-ro")
+
+        p_rw = default_profile("grw", repos=[RepoConfig(path="/tmp/app", name="app")])
+        p_rw.features.git_mode = "host-rw"
+        m_rw = p_rw.effective_masks()
+        self.assertNotIn(".git", m_rw["dir_names"])
+        self.assertNotIn(".git", m_rw["readonly_paths"])
+        self.assertIn(".git/hooks", m_rw["readonly_paths"])
+        self.assertEqual(profile_from_toml(profile_to_toml(p_rw)).effective_git_mode(), "host-rw")
+
+        p_none = default_profile("gnone", repos=[RepoConfig(path="/tmp/app", name="app")])
+        p_none.features.git_mode = "none"
+        m_none = p_none.effective_masks()
+        self.assertIn(".git", m_none["dir_names"])
+        self.assertEqual(profile_from_toml(profile_to_toml(p_none)).effective_git_mode(), "none")
+
+        p_log = default_profile("glog", repos=[RepoConfig(path="/tmp/app", name="app")])
+        p_log.features.git_mode = "log-only"
+        p_log.features.git_log_limit = 50
+        m_log = p_log.effective_masks()
+        self.assertIn(".git", m_log["dir_names"])
+        reloaded_log = profile_from_toml(profile_to_toml(p_log))
+        self.assertEqual(reloaded_log.effective_git_mode(), "log-only")
+        self.assertEqual(reloaded_log.features.git_log_limit, 50)
+        p_log.features.git_log_limit = 0
+        self.assertTrue(any("git_log_limit" in e for e in p_log.validate()))
+
 
 class TestProfilesCrud(unittest.TestCase):
     def test_crud_and_active_pointer(self) -> None:

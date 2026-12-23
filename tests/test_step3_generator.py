@@ -474,6 +474,74 @@ class TestGenerator(unittest.TestCase):
             )
             self.assertIn("inner bubblewrap sandbox is disabled", render_agents_md(profile).lower())
 
+    def test_git_modes_generator(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "app"
+            repo.mkdir()
+
+            for gmode in ("host-ro", "host-rw", "none"):
+                state = root / f"state-{gmode}"
+                p = default_profile(f"gm-{gmode}", repos=[RepoConfig(path=str(repo), name="app", mode="rw")])
+                p.agents["agy"] = AgentConfig(enabled=True)
+                p.features.git_mode = gmode
+                p.features.session_git = False
+                art = generate_all(p, state)
+                compose = yaml.safe_load(art.compose_path.read_text(encoding="utf-8"))
+                env = compose["services"]["claude"]["environment"]
+                self.assertEqual(env["AIVORY_GIT_MODE"], gmode)
+                self.assertEqual(env["AIVORY_SESSION_GIT"], "0")
+
+                cs = json.loads((art.generated_dir / "claude" / "settings.json").read_text(encoding="utf-8"))
+                self.assertNotIn("/home/agent/session-git", cs["sandbox"]["filesystem"]["allowWrite"])
+                a_guard = art.generated_dir / "agy" / "guard.py"
+                self.assertEqual(
+                    _run_guard(a_guard, {"toolCall": {"name": "write_file", "args": {"Path": "/workspace/app/.git/hooks/pre-commit"}}})["decision"],
+                    "deny",
+                )
+                agents_md = render_agents_md(p)
+                if gmode == "host-ro":
+                    self.assertIn("Edit(//**/.git/**)", cs["permissions"]["deny"])
+                    self.assertEqual(
+                        _run_guard(a_guard, {"toolCall": {"name": "write_file", "args": {"Path": "/workspace/app/.git/config"}}})["decision"],
+                        "deny",
+                    )
+                    self.assertIn("mounted read-only (`host-ro`)", agents_md)
+                elif gmode == "host-rw":
+                    self.assertIn("Edit(//**/.git/hooks/**)", cs["permissions"]["deny"])
+                    self.assertNotIn("Edit(//**/.git/**)", cs["permissions"]["deny"])
+                    self.assertIn("writable on `rw` repositories (`host-rw`)", agents_md)
+                else:
+                    self.assertIn('git_mode = "none"', agents_md)
+
+            # log-only: emits metadata snapshot JSON with no file content or emails.
+            lo_repo = root / "lorepo"
+            lo_repo.mkdir()
+            subprocess.run(["/usr/bin/git", "init", "-q", "-b", "main", str(lo_repo)], check=True)
+            subprocess.run(["/usr/bin/git", "-C", str(lo_repo), "config", "user.name", "Alice"], check=True)
+            subprocess.run(["/usr/bin/git", "-C", str(lo_repo), "config", "user.email", "alice@private.local"], check=True)
+            (lo_repo / "secret.txt").write_text("TOP_SECRET_PAYLOAD_999\n", encoding="utf-8")
+            subprocess.run(["/usr/bin/git", "-C", str(lo_repo), "add", "."], check=True)
+            subprocess.run(["/usr/bin/git", "-C", str(lo_repo), "commit", "-q", "-m", "Add config"], check=True)
+
+            p_lo = default_profile("gm-log", repos=[RepoConfig(path=str(lo_repo), name="lorepo", mode="rw")])
+            p_lo.features.git_mode = "log-only"
+            p_lo.features.git_log_limit = 25
+            lo_state = root / "state-log-only"
+            lo_art = generate_all(p_lo, lo_state)
+            lo_compose = yaml.safe_load(lo_art.compose_path.read_text(encoding="utf-8"))
+            self.assertEqual(lo_compose["services"]["claude"]["environment"]["AIVORY_GIT_MODE"], "log-only")
+            snap_file = lo_art.generated_dir / "git-log" / "lorepo.json"
+            self.assertTrue(snap_file.is_file())
+            snap_text = snap_file.read_text(encoding="utf-8")
+            self.assertNotIn("TOP_SECRET_PAYLOAD_999", snap_text)
+            self.assertNotIn("alice@private.local", snap_text)
+            snap_data = json.loads(snap_text)
+            self.assertEqual(len(snap_data), 1)
+            self.assertEqual(snap_data[0]["author"], "Alice")
+            self.assertEqual(snap_data[0]["subject"], "Add config")
+            self.assertIn('git_mode = "log-only"', render_agents_md(p_lo))
+
 
 if __name__ == "__main__":
     unittest.main()

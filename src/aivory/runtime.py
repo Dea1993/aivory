@@ -673,6 +673,7 @@ def show_status(
         f"toolchains    : {', '.join(profile.effective_toolchains())}",
         f"sidecars      : {', '.join(profile.enabled_services()) or 'none'}",
         f"forwards      : {', '.join(profile.effective_forwards()) or 'none'}",
+        f"git mode      : {profile.effective_git_mode()}",
         f"network       : {net_desc}",
         f"inner sandbox : {sbx_desc}",
         f"browser live  : {'enabled' if profile.features.browser_live else 'disabled'}",

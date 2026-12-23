@@ -303,12 +303,6 @@ SERVICES: dict[str, ServiceSpec] = {
 
 
 FEATURES: dict[str, FeatureSpec] = {
-    "session_git": FeatureSpec(
-        id="session_git",
-        label="Session Git",
-        description="Isolated per-repo baseline git without real history",
-        default_enabled=True,
-    ),
     "persistent_memory": FeatureSpec(
         id="persistent_memory",
         label="Persistent Memory",

@@ -240,6 +240,7 @@ def _scan_repo(
                     follow("F", st.st_ino, rel_f)
 
     # 3. Single case-insensitive walk for directory/file name patterns.
+    expose_host_git = profile.effective_git_mode() in ("host-ro", "host-rw")
     for cur_root, dirnames, filenames in os.walk(host_root, topdown=True, followlinks=False):
         cur_path = Path(cur_root)
         next_dirs: list[str] = []
@@ -252,6 +253,9 @@ def _scan_repo(
             if stat.S_ISLNK(st.st_mode) or st.st_dev != root_dev:
                 continue
             rel_d = full_d.relative_to(host_root).as_posix()
+            if dname.lower() == ".git" and expose_host_git:
+                # Never walk/mask .git internals when exposing host .git (ro or rw).
+                continue
             if rel_d in dirs:
                 # Already masked (explicit or moved): prune without descending.
                 continue
@@ -375,6 +379,7 @@ def scan_unmasked_private_keys(
     warnings: list[str] = []
     masked_dirs_set = set(report.dirs_masked)
     masked_files_set = set(report.files_masked)
+    expose_host_git = profile.effective_git_mode() in ("host-ro", "host-rw")
 
     for repo in profile.repos:
         repo_name = repo.resolved_name()
@@ -394,6 +399,8 @@ def scan_unmasked_private_keys(
                 except OSError:
                     continue
                 if stat.S_ISLNK(st.st_mode) or st.st_dev != root_dev:
+                    continue
+                if dname.lower() == ".git" and expose_host_git:
                     continue
                 rel_d = full_d.relative_to(host_root).as_posix()
                 if f"{container_root}/{rel_d}" in masked_dirs_set:

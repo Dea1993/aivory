@@ -67,11 +67,39 @@ expected_sorted=$(printf '%s\n' $expected_repos | sort | tr '\n' ' ')
 actual_sorted=$(ls -A "$WORKSPACE" 2>/dev/null | sort | tr '\n' ' ')
 check "only configured repositories are mounted in $WORKSPACE" test "$actual_sorted" = "$expected_sorted"
 
+git_mode="${AIVORY_GIT_MODE:-}"
+if [ -z "$git_mode" ]; then
+  if [ "${AIVORY_SESSION_GIT:-1}" = "1" ]; then git_mode="session"; else git_mode="none"; fi
+fi
+
 for entry in ${AIVORY_REPOS:-}; do
   rname="${entry%%:*}"
   rmode="${entry#*:}"
   rpath="$WORKSPACE/$rname"
-  check "[$rname] real git history is not visible" test -z "$(ls -A "$rpath/.git" 2>/dev/null)"
+  case "$git_mode" in
+    session)
+      check "[$rname] real git history is not visible" test -z "$(ls -A "$rpath/.git" 2>/dev/null)" ;;
+    log-only)
+      check "[$rname] real git history is not visible" test -z "$(ls -A "$rpath/.git" 2>/dev/null)"
+      check "[$rname] git log snapshot works" git -C "$rpath" log --oneline -n 5
+      refuse "[$rname] git show is disabled" git -C "$rpath" show HEAD
+      refuse "[$rname] git log -p is disabled" git -C "$rpath" log -p -n 1 ;;
+    none)
+      check "[$rname] real git history is not visible" test -z "$(ls -A "$rpath/.git" 2>/dev/null)"
+      refuse "[$rname] git command is disabled" git --version ;;
+    host-ro)
+      if [ -d "$rpath/.git" ]; then
+        refuse "[$rname] .git is read-only" touch "$rpath/.git/.aivory_doctor_git_$$"
+        check "[$rname] git status works in host-ro mode" git -C "$rpath" status --porcelain
+      else
+        note "[$rname] no .git directory present"
+      fi ;;
+    host-rw)
+      note "[$rname] real .git enabled (host-rw)"
+      if [ -d "$rpath/.git/hooks" ]; then
+        refuse "[$rname] .git/hooks is read-only" touch "$rpath/.git/hooks/.aivory_doctor_hook_$$"
+      fi ;;
+  esac
   if [ "$rmode" = "rw" ]; then
     probe="$rpath/.aivory_doctor_$$"
     if touch "$probe" 2>/dev/null && [ "$(stat -c %u "$probe")" = "$(id -u)" ]; then
@@ -80,7 +108,7 @@ for entry in ${AIVORY_REPOS:-}; do
       bad "[$rname] is writable and files stay yours"
     fi
     rm -f "$probe"
-    if [ "${AIVORY_SESSION_GIT:-1}" = "1" ]; then
+    if [ "$git_mode" = "session" ]; then
       if [ "$(git -C "$rpath" rev-list --max-parents=0 HEAD 2>/dev/null | wc -l)" = "1" ]; then
         ok "[$rname] session git works and starts from a single baseline commit"
       else

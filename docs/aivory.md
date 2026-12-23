@@ -72,9 +72,10 @@ Some profile fields are intentionally kept out of the wizard UI and can be edite
   - `databases` — list of databases to create; when `postgres` lists more than one DB, `aivory` generates `generated/services/postgres-init.sh` to create each DB and load SQL files from `init_dir` (files named `<db>.<something>.sql` load in pass 2 into `<db>`).
 - **Per-repository mask rules** (inside `[[repos]]`):
   - `mask_extra_dir_names`, `mask_extra_dirs`, `mask_extra_file_names`, `mask_extra_paths`, `mask_extra_readonly_paths`
-  - `mask_exclude_dir_names`, `mask_exclude_file_names`, `mask_exclude_readonly_paths` (`.git` can never be excluded)
+  - `mask_exclude_dir_names`, `mask_exclude_file_names`, `mask_exclude_readonly_paths` (`.git` handling is controlled globally by `features.git_mode`)
 - **`features` tuning**:
   - `session_git_max_file_mb` (default `10`): files larger than this are excluded from `session-git` baselines.
+  - `git_log_limit` (default `200`): maximum number of commits exported into `generated/git-log/<repo>.json` when `git_mode = "log-only"`.
   - `browser_port` (default `6080`), `browser_slowmo` (default `400` ms).
 
 Re-run `aivory build` after changing `Dockerfile`-affecting fields (agents, versions, toolchains, extra packages, or `dockerfile_snippet`).
@@ -93,7 +94,7 @@ Re-run `aivory build` after changing `Dockerfile`-affecting fields (agents, vers
 ### 2. Fail-closed secret masking
 - Before launching the container, `aivory` scans every mounted repository and generates `compose.masks.yml` mounting empty read-only files/directories over secrets (and read-only bind mounts over existing agent/editor config files in `rw` repos).
 - For masked `.py` files, matching `.pyc` / `__pycache__/*.pyc` bytecode files are masked automatically too.
-- At container startup, `entrypoint.sh` verifies every entry in `masks.list` and checks that every `<repo>/.git` is empty; if anything fails, **the container refuses to start**.
+- At container startup, `entrypoint.sh` verifies every entry in `masks.list` and checks `.git` matches `git_mode` (empty in `session`/`log-only`/`none`, read-only in `host-ro`, `.git/hooks` read-only in `host-rw`); if anything fails, **the container refuses to start**.
 - `masks.inodes` tracks explicitly masked paths by inode so renaming a parent directory on the host keeps the target masked (with a warning).
 - `readonly.missing` records config paths (`AGENTS.md`, `.claude`, `.vscode`, etc.) that did not exist at launch; if an agent creates any of them during the session, `aivory` prints a warning on exit.
 - `aivory build` and `aivory doctor` run an embedded private-key scanner over unmasked text files and warn if anything looks suspicious.
@@ -131,12 +132,15 @@ When launching a session command (`aivory`, `shell`, `run`, `browser`), the star
 3. If the profile has a single repo: `/workspace/<repo>/<workdir>` (or `/workspace/<repo>` if `workdir` is empty).
 4. Otherwise (multiple repos, launched from outside): `/workspace`.
 
-### Isolated `session-git`
+### Git modes (`features.git_mode`)
 
-- Real `.git` directories are always masked empty and never exposed.
-- When `session_git = true`, `entrypoint.sh` maintains a separate git repository under `/home/agent/session-git/<repo>` for every **`rw`** repo (skipped for `ro` repos).
-- At each session start it resets to a single baseline commit (`session baseline ...`), excluding masked paths and files larger than `session_git_max_file_mb`.
-- The `git` wrapper in `/opt/aivory/container/bin/git` automatically detects which repo you are in (including `-C <path>`), so `git status` and `git diff` work normally with zero remotes and zero real history.
+`aivory` supports 5 modes controlled by `features.git_mode` (legacy `session_git = false` maps to `"none"`):
+
+- **`session` (default)**: real `.git` directories are masked empty. `entrypoint.sh` maintains a separate git repo under `/home/agent/session-git/<repo>` for every **`rw`** repo (skipped for `ro` repos), reset at startup to a single baseline commit excluding masked paths and files larger than `session_git_max_file_mb`. The `git` wrapper automatically routes calls (including `-C <path>`) with zero remotes and zero real history.
+- **`log-only`**: real `.git` directories are masked empty so historical file contents/objects never enter the container. Before launch, `aivory` exports commit metadata only (hash, date, author name, subject, body — up to `features.git_log_limit`) into `generated/git-log/<repo>.json`. The `git` wrapper serves `git log` (supporting `--oneline`, `-n`, `--grep`, `-i`, `--author`, `--reverse`) from that snapshot and rejects `show`, `diff`, `status`, and diff/patch/stat flags (`-p`, `--stat`, `--name-only`, etc.).
+- **`host-ro`**: real `.git` is mounted read-only (never walked by secret masking) and the `git` wrapper sets `GIT_OPTIONAL_LOCKS=0`. Read commands (`status`, `diff`, `log`, `blame`) work while writes are blocked.
+- **`host-rw`**: real `.git` is writable on `rw` repos while `.git/hooks` stays protected read-only.
+- **`none`**: real `.git` is masked empty, no `session-git` is created, and the `git` wrapper rejects all `git` invocations with exit code `1`.
 
 ### `make` log capture
 
@@ -158,7 +162,7 @@ aivory logs <target>   # follow output (ANSI escape codes stripped)
   - On first launch, the profile default seeds the agent config (`~/.claude/settings.json`, `~/.codex/config.toml`, `~/.gemini/antigravity-cli/settings.json`).
   - If you switch models inside an agent (e.g., `/model`), that selection is **preserved across restarts** even if the profile still lists the old default.
   - If you explicitly change the model in the profile via `aivory config`, `aivory` detects the mismatch against `last-profile-model` and applies the new profile value.
-  - For `agy`, protected keys (`enableTerminalSandbox`, `toolPermission`, `permissions`, `modelProvider`) are always stripped from the saved user file and re-applied from the generated policy so tampering cannot weaken sandbox rules.
+  - For `agy`, `enableTerminalSandbox`, `toolPermission`, `modelProvider`, `permissions.deny`, and generated file/MCP `permissions.allow` rules are always enforced from the profile, while user-persisted `command(...)` rules in `permissions.allow` (excluding blanket wildcards like `command(*)`) are preserved across restarts and synced to both `~/.gemini/antigravity-cli/settings.json` and `~/.aivory/agy-settings.json`.
 
 ---
 

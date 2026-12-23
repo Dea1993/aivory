@@ -278,6 +278,42 @@ class TestMasksEngine(unittest.TestCase):
             self.assertTrue(any("src/leak.py" in w for w in report.warnings))
             self.assertFalse(any("masked.pem" in w for w in report.warnings))
 
+    def test_git_mode_masks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "proj"
+            state = root / "state"
+            _touch(repo / ".git" / "HEAD", "ref: refs/heads/main\n")
+            _touch(repo / ".git" / "hooks" / "pre-commit", "#!/bin/sh\n")
+            _touch(repo / ".git" / "objects" / "ab" / "cd", "obj")
+            _touch(repo / ".env", "SECRET=1\n")
+
+            # host-ro: .git mounted read-only, .git internals never walked/masked.
+            p_ro = default_profile("hro", repos=[RepoConfig(path=str(repo), name="proj", mode="rw")])
+            p_ro.features.git_mode = "host-ro"
+            rep_ro = generate_masks(p_ro, state)
+            self.assertNotIn("/workspace/proj/.git", rep_ro.dirs_masked)
+            self.assertIn("/workspace/proj/.git", rep_ro.readonly_paths)
+            self.assertIn("R\t/workspace/proj/.git", rep_ro.masks_list_path.read_text(encoding="utf-8"))
+            self.assertIn("/workspace/proj/.env", rep_ro.files_masked)
+
+            # host-rw: .git unmasked, .git/hooks mounted read-only.
+            p_rw = default_profile("hrw", repos=[RepoConfig(path=str(repo), name="proj", mode="rw")])
+            p_rw.features.git_mode = "host-rw"
+            rep_rw = generate_masks(p_rw, state)
+            self.assertNotIn("/workspace/proj/.git", rep_rw.dirs_masked)
+            self.assertNotIn("/workspace/proj/.git", rep_rw.readonly_paths)
+            self.assertIn("/workspace/proj/.git/hooks", rep_rw.readonly_paths)
+            self.assertIn("R\t/workspace/proj/.git/hooks", rep_rw.masks_list_path.read_text(encoding="utf-8"))
+
+            # none and log-only: .git masked empty (D\t).
+            for gmode in ("none", "log-only"):
+                p_m = default_profile(f"h-{gmode}", repos=[RepoConfig(path=str(repo), name="proj", mode="rw")])
+                p_m.features.git_mode = gmode
+                rep_m = generate_masks(p_m, state)
+                self.assertIn("/workspace/proj/.git", rep_m.dirs_masked)
+                self.assertIn("D\t/workspace/proj/.git", rep_m.masks_list_path.read_text(encoding="utf-8"))
+
 
 if __name__ == "__main__":
     unittest.main()

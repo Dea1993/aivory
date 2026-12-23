@@ -6,7 +6,205 @@ set -euo pipefail
 
 REAL_GIT="${AIVORY_REAL_GIT:-/usr/bin/git}"
 
-if [ "${AIVORY_SESSION_GIT:-1}" != "1" ] || [ -n "${GIT_DIR:-}" ]; then
+git_mode="${AIVORY_GIT_MODE:-}"
+if [ -z "$git_mode" ]; then
+  if [ "${AIVORY_SESSION_GIT:-1}" = "1" ]; then git_mode="session"; else git_mode="none"; fi
+fi
+
+case "$git_mode" in
+  none)
+    echo "aivory: git is disabled in this profile (git_mode=none)" >&2
+    exit 1 ;;
+  log-only)
+    target_dir="$PWD"
+    args=("$@")
+    subcmd=""
+    sub_start=0
+    i=0
+    while [ "$i" -lt "${#args[@]}" ]; do
+      arg="${args[$i]}"
+      case "$arg" in
+        --version|-v)
+          exec "$REAL_GIT" --version ;;
+        -C)
+          if [ $((i + 1)) -lt "${#args[@]}" ]; then
+            next="${args[$((i + 1))]}"
+            case "$next" in
+              /*) target_dir="$next" ;;
+              *)  target_dir="$target_dir/$next" ;;
+            esac
+            i=$((i + 2))
+            continue
+          fi
+          break ;;
+        -C*)
+          next="${arg#-C}"
+          case "$next" in
+            /*) target_dir="$next" ;;
+            *)  target_dir="$target_dir/$next" ;;
+          esac
+          i=$((i + 1))
+          continue ;;
+        -c|--git-dir|--work-tree|--namespace|--super-prefix|--exec-path|--config-env)
+          i=$((i + 2))
+          continue ;;
+        -*)
+          i=$((i + 1))
+          continue ;;
+        *)
+          subcmd="$arg"
+          sub_start=$((i + 1))
+          break ;;
+      esac
+    done
+    if [ "$subcmd" != "log" ]; then
+      echo "aivory: only 'git log' (commit metadata without diffs) is allowed in this profile (git_mode=log-only)" >&2
+      exit 1
+    fi
+    ws_root=$(realpath -m "${AIVORY_WORKSPACE:-/workspace}")
+    abs_dir=$(realpath -m "$target_dir")
+    repo_name=""
+    case "$abs_dir/" in
+      "$ws_root"/*)
+        rel="${abs_dir#"$ws_root"/}"
+        cand="${rel%%/*}"
+        if [ -n "$cand" ] && [ "$cand" != "$abs_dir" ]; then
+          repo_name="$cand"
+        fi
+        ;;
+    esac
+    if [ -z "$repo_name" ]; then
+      echo "aivory: not inside a mounted repository under $ws_root (git_mode=log-only)" >&2
+      exit 1
+    fi
+    gen_dir="${AIVORY_GEN_DIR:-/etc/aivory/generated}"
+    snap_file="$gen_dir/git-log/$repo_name.json"
+    exec python3 - "$snap_file" "${args[@]:$sub_start}" <<'PYEOF'
+import json, pathlib, re, sys
+
+snap_path = pathlib.Path(sys.argv[1])
+args = sys.argv[2:]
+
+FORBIDDEN_EXACT = {
+    "-p", "--patch", "-u", "--stat", "--numstat", "--shortstat",
+    "--dirstat", "--summary", "--name-only", "--name-status", "--raw",
+    "-S", "-G", "--pickaxe-all", "--word-diff", "--ext-diff",
+}
+FORBIDDEN_PREFIXES = (
+    "--stat=", "--dirstat=", "--word-diff=", "-S", "-G", "-u",
+)
+
+oneline = False
+reverse = False
+ignore_case = False
+limit = None
+grep_pats = []
+author_pats = []
+
+i = 0
+while i < len(args):
+    a = args[i]
+    if a == "--":
+        break
+    if a in FORBIDDEN_EXACT or any(a.startswith(pfx) for pfx in FORBIDDEN_PREFIXES):
+        print(
+            f"aivory: flag '{a}' is disabled in git_mode=log-only (no diffs, stats, or file contents).",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    if a == "--oneline":
+        oneline = True
+    elif a == "--reverse":
+        reverse = True
+    elif a in ("-i", "--regexp-ignore-case"):
+        ignore_case = True
+    elif a in ("-n", "--max-count") and i + 1 < len(args):
+        i += 1
+        try:
+            limit = int(args[i])
+        except ValueError:
+            print(f"aivory: invalid count '{args[i]}'", file=sys.stderr)
+            sys.exit(1)
+    elif a.startswith("--max-count="):
+        try:
+            limit = int(a.split("=", 1)[1])
+        except ValueError:
+            print(f"aivory: invalid count '{a}'", file=sys.stderr)
+            sys.exit(1)
+    elif a.startswith("-n") and len(a) > 2 and a[2:].isdigit():
+        limit = int(a[2:])
+    elif a.startswith("-") and len(a) > 1 and a[1:].isdigit():
+        limit = int(a[1:])
+    elif a == "--grep" and i + 1 < len(args):
+        i += 1
+        grep_pats.append(args[i])
+    elif a.startswith("--grep="):
+        grep_pats.append(a.split("=", 1)[1])
+    elif a == "--author" and i + 1 < len(args):
+        i += 1
+        author_pats.append(args[i])
+    elif a.startswith("--author="):
+        author_pats.append(a.split("=", 1)[1])
+    elif a in ("--no-patch", "-s", "--no-pager", "--decorate", "--no-decorate", "--all"):
+        pass
+    i += 1
+
+if not snap_path.is_file():
+    sys.exit(0)
+
+try:
+    entries = json.loads(snap_path.read_text(encoding="utf-8"))
+except Exception as exc:
+    print(f"aivory: could not read git log snapshot: {exc}", file=sys.stderr)
+    sys.exit(1)
+
+if not isinstance(entries, list):
+    sys.exit(0)
+
+flags = re.IGNORECASE if ignore_case else 0
+grep_res = [re.compile(p, flags) for p in grep_pats]
+author_res = [re.compile(p, flags) for p in author_pats]
+
+filtered = []
+for e in entries:
+    msg = (e.get("subject", "") + "\n" + e.get("body", "")).strip()
+    auth = e.get("author", "")
+    if grep_res and not any(rx.search(msg) for rx in grep_res):
+        continue
+    if author_res and not any(rx.search(auth) for rx in author_res):
+        continue
+    filtered.append(e)
+
+if reverse:
+    filtered.reverse()
+if limit is not None:
+    filtered = filtered[:max(0, limit)]
+
+for e in filtered:
+    if oneline:
+        print(f"{e.get('short', '')} {e.get('subject', '')}")
+    else:
+        print(f"commit {e.get('hash', '')}")
+        print(f"Author: {e.get('author', '')}")
+        print(f"Date:   {e.get('date', '')}")
+        print()
+        print(f"    {e.get('subject', '')}")
+        body = e.get("body", "").strip()
+        if body:
+            print()
+            for line in body.splitlines():
+                print(f"    {line}" if line else "")
+        print()
+PYEOF
+    ;;
+  host-ro)
+    export GIT_OPTIONAL_LOCKS=0
+    exec "$REAL_GIT" "$@" ;;
+  host-rw)
+    exec "$REAL_GIT" "$@" ;;
+esac
+
+if [ -n "${GIT_DIR:-}" ]; then
   exec "$REAL_GIT" "$@"
 fi
 
