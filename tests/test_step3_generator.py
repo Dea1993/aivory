@@ -22,15 +22,18 @@ from aivory.schema import (
     AgentConfig,
     FeaturesConfig,
     MaskConfig,
+    MountConfig,
     NetworkConfig,
     Profile,
     RepoConfig,
     ResourcesConfig,
     SandboxConfig,
     ServiceConfig,
+    SshConfig,
     ToolchainConfig,
     default_profile,
 )
+from aivory.ssh import parse_ssh_config_hosts, resolve_ssh_allowed_targets
 
 
 def _run_guard(script: Path, payload: dict) -> dict:
@@ -541,6 +544,206 @@ class TestGenerator(unittest.TestCase):
             self.assertEqual(snap_data[0]["author"], "Alice")
             self.assertEqual(snap_data[0]["subject"], "Add config")
             self.assertIn('git_mode = "log-only"', render_agents_md(p_lo))
+
+    def test_extra_mounts_env_and_ssh_generator_and_sanitization(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "wb" / "src"
+            ext_etc = root / "wb" / "etc"
+            ext_rw = root / "wb" / "data"
+            ssh_dir = root / "host_ssh"
+            conf_d = ssh_dir / "config.d"
+            state = root / "state"
+            repo.mkdir(parents=True)
+            ext_etc.mkdir(parents=True)
+            ext_rw.mkdir(parents=True)
+            conf_d.mkdir(parents=True)
+
+            priv = ssh_dir / "agent_ed25519"
+            priv.write_text("PRIVATE KEY DATA\n", encoding="utf-8")
+            priv.chmod(0o600)
+            pub = ssh_dir / "agent_ed25519.pub"
+            pub.write_text("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAItest aivory\n", encoding="utf-8")
+
+            (ssh_dir / "config").write_text(
+                "Include ~/.ssh/config.d/*.conf\n"
+                "Host jump\n"
+                "  HostName 10.10.0.5\n"
+                "  User deploy\n"
+                "  IdentityFile ~/.ssh/personal_id\n"
+                "  ForwardAgent yes\n",
+                encoding="utf-8",
+            )
+            (conf_d / "10-prod.conf").write_text(
+                "Host prod-ro\n"
+                "  HostName prod.example.com\n"
+                "  Port 2222\n"
+                "  User readonly\n",
+                encoding="utf-8",
+            )
+            (ssh_dir / "known_hosts").write_text("prod.example.com ssh-ed25519 AAAA\n", encoding="utf-8")
+
+            p = default_profile(
+                "wbssh",
+                repos=[RepoConfig(path=str(repo), name="wb-src", mount_path="/workspace/wubook/src")],
+            )
+            p.agents["agy"] = AgentConfig(enabled=True)
+            p.mounts = [
+                MountConfig(source=str(ext_etc), target="/workspace/wubook/etc", mode="ro", description="External cfg"),
+                MountConfig(source=str(ext_rw), target="/var/tmp/wb-data", mode="rw"),
+            ]
+            p.env = {"WB_INI": "/workspace/wubook/etc/app.ini"}
+            p.ssh = SshConfig(
+                enabled=True,
+                mode="agent",
+                key_path=str(priv),
+                config_path=str(ssh_dir / "config"),
+                config_d_dir=str(conf_d),
+                known_hosts_path=str(ssh_dir / "known_hosts"),
+                strict_host_key_checking="yes",
+                allowed_hosts=["prod-ro", "jump"],
+            )
+
+            art = generate_all(p, state)
+            df = art.dockerfile_path.read_text(encoding="utf-8")
+            self.assertIn("openssh-client", df)
+
+            compose = yaml.safe_load(art.compose_path.read_text(encoding="utf-8"))
+            cenv = compose["services"]["claude"]["environment"]
+            self.assertEqual(cenv["WB_INI"], "/workspace/wubook/etc/app.ini")
+            self.assertEqual(cenv["AIVORY_SSH_ENABLED"], "1")
+            self.assertEqual(cenv["AIVORY_SSH_MODE"], "agent")
+
+            self.assertIn("wb-src\trw\t/workspace/wubook/src\n", (art.generated_dir / "repos.tsv").read_text(encoding="utf-8"))
+            self.assertIn("/workspace/wubook/etc\tro\n", (art.generated_dir / "mounts.tsv").read_text(encoding="utf-8"))
+
+            client_cfg = (art.generated_dir / "ssh" / "client_config").read_text(encoding="utf-8")
+            self.assertIn("IdentitiesOnly yes", client_cfg)
+            self.assertIn("ForwardAgent no", client_cfg)
+            self.assertIn("StrictHostKeyChecking yes", client_cfg)
+            self.assertIn("ssh_tunnel_client.py %h %p", client_cfg)
+            user_cfg = (art.generated_dir / "ssh" / "user_config").read_text(encoding="utf-8")
+            self.assertIn("Include /etc/aivory/generated/ssh/config.d/*.conf", user_cfg)
+            self.assertIn("# aivory stripped: IdentityFile", user_cfg)
+            self.assertIn("# aivory stripped: ForwardAgent", user_cfg)
+
+            aliases, amap = parse_ssh_config_hosts(str(ssh_dir / "config"), str(conf_d))
+            self.assertEqual(aliases, ["jump", "prod-ro"])
+            self.assertEqual(
+                resolve_ssh_allowed_targets(["prod-ro", "jump"], amap),
+                [("10.10.0.5", 22), ("prod.example.com", 2222)],
+            )
+
+            c_guard = art.generated_dir / "claude" / "guard.py"
+            self.assertEqual(
+                _run_guard(c_guard, {"tool_name": "Bash", "tool_input": {"command": "ssh prod-ro ls"}}),
+                {},
+            )
+            self.assertEqual(
+                _run_guard(c_guard, {"tool_name": "Read", "tool_input": {"file_path": "/etc/aivory/ssh/id_agent"}})["hookSpecificOutput"]["permissionDecision"],
+                "deny",
+            )
+            self.assertEqual(
+                _run_guard(c_guard, {"tool_name": "Read", "tool_input": {"file_path": "/workspace/wubook/src/.ssh/id_rsa"}})["hookSpecificOutput"]["permissionDecision"],
+                "deny",
+            )
+            a_guard = art.generated_dir / "agy" / "guard.py"
+            self.assertEqual(
+                _run_guard(a_guard, {"toolCall": {"name": "read_file", "args": {"Path": "/workspace/wubook/etc/app.ini"}}})["decision"],
+                "allow",
+            )
+            self.assertEqual(
+                _run_guard(a_guard, {"toolCall": {"name": "write_file", "args": {"Path": "/var/tmp/wb-data/out.txt"}}})["decision"],
+                "allow",
+            )
+            self.assertEqual(
+                _run_guard(a_guard, {"toolCall": {"name": "read_file", "args": {"Path": "/etc/aivory/ssh/id_agent"}}})["decision"],
+                "deny",
+            )
+
+            amd = render_agents_md(p)
+            self.assertIn("Extra host mounts", amd)
+            self.assertIn("WB_INI", amd)
+            self.assertIn("prod-ro", amd)
+
+    def test_sidecar_mounts_pgbouncer_and_custom_sidecar(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "app"
+            cfg_dir = root / "configs"
+            state = root / "state"
+            repo.mkdir()
+            cfg_dir.mkdir()
+            rb_conf = cfg_dir / "rabbitmq.conf"
+            rb_conf.write_text("listeners.tcp.default = 5672\n", encoding="utf-8")
+            pgb_ini = cfg_dir / "pgbouncer.ini"
+            pgb_ini.write_text("[databases]\napp = host=postgres port=5432 dbname=app\n", encoding="utf-8")
+
+            p = default_profile("svcs", repos=[RepoConfig(path=str(repo), name="app")])
+            p.services["rabbitmq"] = ServiceConfig(
+                enabled=True,
+                mounts=[f"{rb_conf}:/etc/rabbitmq/rabbitmq.conf:ro"],
+            )
+            p.services["pgbouncer"] = ServiceConfig(
+                enabled=True,
+                mounts=[f"{pgb_ini}:/etc/pgbouncer/pgbouncer.ini:ro"],
+            )
+            p.services["memcached"] = ServiceConfig(
+                enabled=True,
+                image="docker.io/library/memcached:1.6",
+                ports=[11211],
+                command=["memcached", "-m", "64"],
+            )
+            art = generate_all(p, state)
+            compose = yaml.safe_load(art.compose_path.read_text(encoding="utf-8"))
+            self.assertIn(f"{rb_conf}:/etc/rabbitmq/rabbitmq.conf:ro", compose["services"]["rabbitmq"]["volumes"])
+            self.assertIn(f"{pgb_ini}:/etc/pgbouncer/pgbouncer.ini:ro", compose["services"]["pgbouncer"]["volumes"])
+            self.assertEqual(compose["services"]["pgbouncer"]["environment"]["DB_HOST"], "postgres")
+            self.assertEqual(compose["services"]["memcached"]["image"], "docker.io/library/memcached:1.6")
+            self.assertEqual(compose["services"]["memcached"]["command"], ["memcached", "-m", "64"])
+            forwards = compose["services"]["claude"]["environment"]["AIVORY_FORWARDS"]
+            self.assertIn("5672:rabbitmq:5672", forwards)
+            self.assertIn("6432:pgbouncer:6432", forwards)
+            self.assertIn("11211:memcached:11211", forwards)
+            amd = render_agents_md(p)
+            self.assertIn("`pgbouncer`", amd)
+            self.assertIn("`memcached`", amd)
+
+            # overlay_dir targets appear in mounts.tsv and AGENTS.md
+            ov_dir = root / "ov"
+            (ov_dir / "keys").mkdir(parents=True)
+            (ov_dir / "keys" / "dummy.pem").write_text("DUMMY", encoding="utf-8")
+            p_ov = default_profile("ovgen", repos=[RepoConfig(path=str(repo), name="app", overlay_dir=str(ov_dir))])
+            art_ov = generate_all(p_ov, root / "state-ov")
+            self.assertIn("/workspace/app/keys/dummy.pem\tro\n", (art_ov.generated_dir / "mounts.tsv").read_text(encoding="utf-8"))
+            self.assertIn("overlay_dir", render_agents_md(p_ov))
+
+    def test_pip_requirements_staging_and_fingerprint(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "app"
+            repo.mkdir()
+            req_file = root / "requirements.txt"
+            req_file.write_text("requests==2.32.0\n", encoding="utf-8")
+
+            p = default_profile("reqs", repos=[RepoConfig(path=str(repo), name="app")])
+            p.toolchain = ToolchainConfig(
+                enabled=["python"],
+                pip_requirements=[str(req_file)],
+                pip_extra_args=["--no-binary", "lxml,xmlsec"],
+            )
+            sdir = root / "state"
+            art1 = generate_all(p, sdir)
+            df = art1.dockerfile_path.read_text(encoding="utf-8")
+            self.assertIn("COPY build-reqs/req-0-requirements.txt /tmp/aivory-reqs/req-0-requirements.txt", df)
+            self.assertIn("--no-binary lxml,xmlsec -r /tmp/aivory-reqs/req-0-requirements.txt", df)
+            self.assertTrue((sdir / "build-reqs" / "req-0-requirements.txt").is_file())
+            self.assertIn(str(req_file), render_agents_md(p))
+
+            # Modifying requirements.txt updates image_fingerprint
+            req_file.write_text("requests==2.32.3\n", encoding="utf-8")
+            art2 = generate_all(p, sdir)
+            self.assertNotEqual(art1.image_fingerprint, art2.image_fingerprint)
 
 
 if __name__ == "__main__":

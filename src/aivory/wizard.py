@@ -13,28 +13,37 @@ from .catalog import (
     SERVICES,
     TOOLCHAINS,
 )
+from .profiles import config_dir
 from .schema import (
     VALID_APPROVAL_POLICIES,
     VALID_GIT_MODES,
+    VALID_SSH_HOST_CHECKING,
+    VALID_SSH_MODES,
     AgentConfig,
     FeaturesConfig,
     MaskConfig,
+    MountConfig,
     NetworkConfig,
     Profile,
     RepoConfig,
     ResourcesConfig,
     SandboxConfig,
     ServiceConfig,
+    SshConfig,
     ToolchainConfig,
+    parse_service_mount,
 )
+from .ssh import default_ssh_key_path, generate_ssh_keypair
 
 TAB_IDS = [
     "tab-repos",
+    "tab-mounts",
     "tab-agents",
     "tab-toolchain",
     "tab-services",
     "tab-features",
     "tab-security",
+    "tab-ssh",
     "tab-masks",
     "tab-summary",
 ]
@@ -134,6 +143,7 @@ def available_commands_for_profile(profile: Profile) -> list[tuple[str, str]]:
         cmds.append(("aivory db-reset [service]", "Drop and recreate sandbox database volume"))
     if profile.network.internet_access:
         cmds.append(("aivory --squid [cmd]", "Force Squid egress restriction for one session"))
+    cmds.append(("aivory ssh-keygen [profile]", "Generate a dedicated ed25519 SSH keypair for the agent"))
     cmds.extend([
         ("aivory doctor [agent]", "Run sandbox self-tests"),
         ("aivory status", "Show profile configuration and running containers"),
@@ -151,7 +161,7 @@ def default_wizard_state(
 ) -> dict[str, Any]:
     """Return a clean JSON-serializable wizard state dict with sensible defaults."""
     repos = (
-        [{"path": str(initial_repo), "name": "", "mode": "rw", "workdir": ""}]
+        [{"path": str(initial_repo), "name": "", "mode": "rw", "workdir": "", "mount_path": "", "overlay_dir": ""}]
         if initial_repo
         else []
     )
@@ -159,6 +169,8 @@ def default_wizard_state(
         "active_tab": "tab-repos",
         "name": name,
         "repos": repos,
+        "mounts": [],
+        "env": {},
         "selected_agents": ["claude"],
         "default_agent": "claude",
         "agent_models": {aid: spec.default_model for aid, spec in AGENTS.items()},
@@ -169,10 +181,14 @@ def default_wizard_state(
         "extra_apt": "",
         "extra_pip": "",
         "extra_npm": "",
+        "pip_requirements": "",
+        "pip_extra_args": "",
         "selected_services": [],
         "service_init_dirs": {
             sid: "" for sid, spec in SERVICES.items() if spec.supports_init_dir
         },
+        "service_mounts": [],
+        "custom_services": [],
         "selected_features": [fid for fid, spec in FEATURES.items() if spec.default_enabled],
         "git_mode": "session",
         "use_default_preset": True,
@@ -203,6 +219,14 @@ def default_wizard_state(
         "sandbox_network_access": False,
         "sandbox_allowed_domains": "",
         "sandbox_allow_local_binding": False,
+        "ssh_enabled": False,
+        "ssh_mode": "agent",
+        "ssh_key_path": "",
+        "ssh_config_path": "",
+        "ssh_config_d_dir": "",
+        "ssh_known_hosts_path": "",
+        "ssh_strict_host_key_checking": "accept-new",
+        "ssh_allowed_hosts": "",
     }
 
 
@@ -229,9 +253,22 @@ def profile_to_wizard_state(profile: Profile, *, active_tab: str = "tab-repos") 
                 "name": r.name,
                 "mode": r.mode,
                 "workdir": r.workdir,
+                "mount_path": r.mount_path,
+                "overlay_dir": r.overlay_dir,
             }
             for r in profile.repos
         ],
+        "mounts": [
+            {
+                "source": m.source,
+                "target": m.target,
+                "mode": m.mode,
+                "apply_masks": ("auto" if m.apply_masks is None else ("on" if m.apply_masks else "off")),
+                "description": m.description,
+            }
+            for m in profile.mounts
+        ],
+        "env": dict(profile.env),
         "selected_agents": profile.enabled_agents(),
         "default_agent": profile.default_agent,
         "agent_models": {
@@ -247,12 +284,34 @@ def profile_to_wizard_state(profile: Profile, *, active_tab: str = "tab-repos") 
         "extra_apt": " ".join(profile.toolchain.extra_apt),
         "extra_pip": " ".join(profile.toolchain.extra_pip),
         "extra_npm": " ".join(profile.toolchain.extra_npm),
-        "selected_services": profile.enabled_services(),
+        "pip_requirements": " ".join(profile.toolchain.pip_requirements),
+        "pip_extra_args": " ".join(profile.toolchain.pip_extra_args),
+        "selected_services": [sid for sid in profile.enabled_services() if sid in SERVICES],
         "service_init_dirs": {
             sid: (profile.services[sid].init_dir if sid in profile.services else "")
             for sid, spec in SERVICES.items()
             if spec.supports_init_dir
         },
+        "service_mounts": [
+            {
+                "service": sid,
+                "source": parse_service_mount(mspec)[0],
+                "target": parse_service_mount(mspec)[1],
+                "mode": parse_service_mount(mspec)[2],
+            }
+            for sid in sorted(profile.services)
+            for mspec in profile.services[sid].mounts
+        ],
+        "custom_services": [
+            {
+                "id": sid,
+                "image": profile.services[sid].image,
+                "ports": " ".join(str(p) for p in profile.services[sid].ports),
+                "command": " ".join(profile.services[sid].command),
+            }
+            for sid in sorted(profile.services)
+            if sid not in SERVICES
+        ],
         "selected_features": [
             fid for fid in FEATURES if getattr(profile.features, fid, False)
         ],
@@ -289,6 +348,14 @@ def profile_to_wizard_state(profile: Profile, *, active_tab: str = "tab-repos") 
         "sandbox_network_access": profile.sandbox.network_access,
         "sandbox_allowed_domains": " ".join(profile.sandbox.allowed_domains),
         "sandbox_allow_local_binding": profile.sandbox.allow_local_binding,
+        "ssh_enabled": profile.ssh.enabled,
+        "ssh_mode": profile.ssh.mode,
+        "ssh_key_path": profile.ssh.key_path,
+        "ssh_config_path": profile.ssh.config_path,
+        "ssh_config_d_dir": profile.ssh.config_d_dir,
+        "ssh_known_hosts_path": profile.ssh.known_hosts_path,
+        "ssh_strict_host_key_checking": profile.ssh.strict_host_key_checking,
+        "ssh_allowed_hosts": " ".join(profile.ssh.allowed_hosts),
     }
 
 
@@ -304,6 +371,8 @@ def build_profile_from_wizard_state(
     extra_apt: str,
     extra_pip: str,
     extra_npm: str,
+    pip_requirements: str = "",
+    pip_extra_args: str = "",
     selected_services: list[str],
     service_init_dirs: dict[str, str],
     selected_features: list[str],
@@ -336,6 +405,18 @@ def build_profile_from_wizard_state(
     sandbox_network_access: bool = False,
     sandbox_allowed_domains: str = "",
     sandbox_allow_local_binding: bool = False,
+    mounts: list[MountConfig] | None = None,
+    env: dict[str, str] | None = None,
+    ssh_enabled: bool = False,
+    ssh_mode: str = "agent",
+    ssh_key_path: str = "",
+    ssh_config_path: str = "",
+    ssh_config_d_dir: str = "",
+    ssh_known_hosts_path: str = "",
+    ssh_strict_host_key_checking: str = "accept-new",
+    ssh_allowed_hosts: str = "",
+    service_mounts: list[dict[str, str]] | None = None,
+    custom_services: list[dict[str, str]] | None = None,
     existing: Profile | None = None,
 ) -> Profile:
     """Construct a Profile from raw wizard form values."""
@@ -355,11 +436,21 @@ def build_profile_from_wizard_state(
         else (selected_agents[0] if selected_agents else "claude")
     )
 
+    svc_mounts_by_id: dict[str, list[str]] = {}
+    for sm in (service_mounts or []):
+        sid = str(sm.get("service", "")).strip()
+        src = str(sm.get("source", "")).strip()
+        tgt = str(sm.get("target", "")).strip()
+        mode = str(sm.get("mode", "ro")).strip() or "ro"
+        if sid and src and tgt:
+            svc_mounts_by_id.setdefault(sid, []).append(f"{src}:{tgt}:{mode}")
+
     services: dict[str, ServiceConfig] = {}
     for sid in SERVICES:
         prev_s = existing.services.get(sid) if existing else None
         is_enabled = sid in selected_services
-        if is_enabled or prev_s is not None:
+        mounts_for_sid = svc_mounts_by_id.get(sid, [])
+        if is_enabled or prev_s is not None or mounts_for_sid:
             services[sid] = ServiceConfig(
                 enabled=is_enabled,
                 image=(prev_s.image if prev_s else ""),
@@ -370,7 +461,38 @@ def build_profile_from_wizard_state(
                 databases=(list(prev_s.databases) if prev_s else []),
                 init_dir=service_init_dirs.get(sid, prev_s.init_dir if prev_s else "").strip(),
                 env=(dict(prev_s.env) if prev_s else {}),
+                ports=(list(prev_s.ports) if prev_s else []),
+                mounts=mounts_for_sid if service_mounts is not None else (list(prev_s.mounts) if prev_s else []),
+                command=(list(prev_s.command) if prev_s else []),
             )
+    for cs in (custom_services or []):
+        cs_id = str(cs.get("id", "")).strip()
+        if not cs_id or cs_id in SERVICES:
+            continue
+        prev_cs = existing.services.get(cs_id) if existing else None
+        raw_ports = parse_csv_or_space(str(cs.get("ports", "")))
+        parsed_ports: list[int] = []
+        for ptok in raw_ports:
+            try:
+                parsed_ports.append(int(ptok))
+            except ValueError:
+                parsed_ports.append(-1)
+        raw_cmd = str(cs.get("command", "")).strip()
+        cmd_list = raw_cmd.split() if raw_cmd else (list(prev_cs.command) if prev_cs else [])
+        services[cs_id] = ServiceConfig(
+            enabled=True,
+            image=str(cs.get("image", "")).strip(),
+            local_port=(prev_cs.local_port if prev_cs else None),
+            extra_ports=(dict(prev_cs.extra_ports) if prev_cs else {}),
+            user=(prev_cs.user if prev_cs else ""),
+            password=(prev_cs.password if prev_cs else ""),
+            databases=(list(prev_cs.databases) if prev_cs else []),
+            init_dir=(prev_cs.init_dir if prev_cs else ""),
+            env=(dict(prev_cs.env) if prev_cs else {}),
+            ports=parsed_ports,
+            mounts=svc_mounts_by_id.get(cs_id, []),
+            command=cmd_list,
+        )
 
     prev_feat = existing.features if existing else FeaturesConfig()
     eff_git_mode = (
@@ -459,6 +581,8 @@ def build_profile_from_wizard_state(
             extra_apt=parse_csv_or_space(extra_apt),
             extra_pip=parse_csv_or_space(extra_pip),
             extra_npm=parse_csv_or_space(extra_npm),
+            pip_requirements=parse_csv_or_space(pip_requirements),
+            pip_extra_args=parse_csv_or_space(pip_extra_args),
             dockerfile_snippet=(existing.toolchain.dockerfile_snippet if existing else ""),
         ),
         services=services,
@@ -496,6 +620,18 @@ def build_profile_from_wizard_state(
             allowed_domains=parse_csv_or_space(sandbox_allowed_domains),
             allow_local_binding=bool(sandbox_allow_local_binding),
         ),
+        mounts=list(mounts) if mounts is not None else [],
+        env=dict(env) if env is not None else {},
+        ssh=SshConfig(
+            enabled=bool(ssh_enabled),
+            mode=(ssh_mode or "agent").strip(),
+            key_path=ssh_key_path.strip(),
+            config_path=ssh_config_path.strip(),
+            config_d_dir=ssh_config_d_dir.strip(),
+            known_hosts_path=ssh_known_hosts_path.strip(),
+            strict_host_key_checking=(ssh_strict_host_key_checking or "accept-new").strip(),
+            allowed_hosts=parse_csv_or_space(ssh_allowed_hosts),
+        ),
     )
 
 
@@ -516,6 +652,8 @@ def wizard_state_to_profile(
         name = str(raw_r.get("name", ""))
         mode = str(raw_r.get("mode", "rw"))
         workdir = str(raw_r.get("workdir", ""))
+        mount_path = str(raw_r.get("mount_path", ""))
+        overlay_dir = str(raw_r.get("overlay_dir", ""))
         rname = name or (Path(path.rstrip("/")).name if path.rstrip("/") else "")
         prev = prev_by_name.get(rname)
         if prev is not None:
@@ -525,6 +663,8 @@ def wizard_state_to_profile(
                     name=name,
                     mode=mode,
                     workdir=workdir,
+                    mount_path=mount_path,
+                    overlay_dir=overlay_dir,
                     mask_extra_dir_names=list(prev.mask_extra_dir_names),
                     mask_extra_dirs=list(prev.mask_extra_dirs),
                     mask_extra_file_names=list(prev.mask_extra_file_names),
@@ -536,7 +676,39 @@ def wizard_state_to_profile(
                 )
             )
         else:
-            repos.append(RepoConfig(path=path, name=name, mode=mode, workdir=workdir))
+            repos.append(
+                RepoConfig(
+                    path=path,
+                    name=name,
+                    mode=mode,
+                    workdir=workdir,
+                    mount_path=mount_path,
+                    overlay_dir=overlay_dir,
+                )
+            )
+
+    mounts: list[MountConfig] = []
+    for raw_m in state.get("mounts", []):
+        if not isinstance(raw_m, dict):
+            continue
+        am_raw = raw_m.get("apply_masks", "auto")
+        if am_raw in (True, "on", "true"):
+            am_val: bool | None = True
+        elif am_raw in (False, "off", "false"):
+            am_val = False
+        else:
+            am_val = None
+        mounts.append(
+            MountConfig(
+                source=str(raw_m.get("source", "")),
+                target=str(raw_m.get("target", "")),
+                mode=str(raw_m.get("mode", "ro")),
+                apply_masks=am_val,
+                description=str(raw_m.get("description", "")),
+            )
+        )
+    raw_env = state.get("env", {})
+    env_dict = {str(k): str(v) for k, v in raw_env.items()} if isinstance(raw_env, dict) else {}
 
     raw_sel_d = state.get("selected_mask_dirs")
     raw_sel_f = state.get("selected_mask_files")
@@ -553,6 +725,8 @@ def wizard_state_to_profile(
         extra_apt=str(state.get("extra_apt", "")),
         extra_pip=str(state.get("extra_pip", "")),
         extra_npm=str(state.get("extra_npm", "")),
+        pip_requirements=str(state.get("pip_requirements", "")),
+        pip_extra_args=str(state.get("pip_extra_args", "")),
         selected_services=list(state.get("selected_services", [])),
         service_init_dirs={str(k): str(v) for k, v in dict(state.get("service_init_dirs", {})).items()},
         selected_features=list(state.get("selected_features", [])),
@@ -585,6 +759,18 @@ def wizard_state_to_profile(
         sandbox_network_access=bool(state.get("sandbox_network_access", False)),
         sandbox_allowed_domains=str(state.get("sandbox_allowed_domains", "")),
         sandbox_allow_local_binding=bool(state.get("sandbox_allow_local_binding", False)),
+        mounts=mounts,
+        env=env_dict,
+        ssh_enabled=bool(state.get("ssh_enabled", False)),
+        ssh_mode=str(state.get("ssh_mode", "agent")),
+        ssh_key_path=str(state.get("ssh_key_path", "")),
+        ssh_config_path=str(state.get("ssh_config_path", "")),
+        ssh_config_d_dir=str(state.get("ssh_config_d_dir", "")),
+        ssh_known_hosts_path=str(state.get("ssh_known_hosts_path", "")),
+        ssh_strict_host_key_checking=str(state.get("ssh_strict_host_key_checking", "accept-new")),
+        ssh_allowed_hosts=str(state.get("ssh_allowed_hosts", "")),
+        service_mounts=[dict(x) for x in state.get("service_mounts", []) if isinstance(x, dict)],
+        custom_services=[dict(x) for x in state.get("custom_services", []) if isinstance(x, dict)],
         existing=existing,
     )
 
@@ -648,8 +834,8 @@ def create_wizard_app(
         .switch-label { width: 1fr; height: auto; }
         .field-label { width: 24; height: auto; padding-top: 1; }
         #summary-text { width: 100%; height: auto; }
-        #repo-msg { width: 100%; height: auto; }
-        #repo-table { height: 8; margin: 1 0; }
+        #repo-msg, #mount-msg, #env-msg, #ssh-msg, #svc-mount-msg, #custom-svc-msg { width: 100%; height: auto; }
+        #repo-table, #mount-table, #env-table, #svc-mount-table, #custom-svc-table { height: 7; margin: 1 0; }
         .warn-box { color: $warning; margin: 1 0; }
         .err-box { color: $error; margin: 1 0; }
         .ok-box { color: $success; margin: 1 0; }
@@ -673,9 +859,46 @@ def create_wizard_app(
                     "name": str(r.get("name", "")),
                     "mode": str(r.get("mode", "rw")),
                     "workdir": str(r.get("workdir", "")),
+                    "mount_path": str(r.get("mount_path", "")),
+                    "overlay_dir": str(r.get("overlay_dir", "")),
                 }
                 for r in base_state.get("repos", [])
                 if isinstance(r, dict)
+            ]
+            self._mounts: list[dict[str, str]] = [
+                {
+                    "source": str(m.get("source", "")),
+                    "target": str(m.get("target", "")),
+                    "mode": str(m.get("mode", "ro")),
+                    "apply_masks": str(m.get("apply_masks", "auto")),
+                    "description": str(m.get("description", "")),
+                }
+                for m in base_state.get("mounts", [])
+                if isinstance(m, dict)
+            ]
+            raw_env = base_state.get("env", {})
+            self._env: dict[str, str] = (
+                {str(k): str(v) for k, v in raw_env.items()} if isinstance(raw_env, dict) else {}
+            )
+            self._service_mounts: list[dict[str, str]] = [
+                {
+                    "service": str(m.get("service", "")),
+                    "source": str(m.get("source", "")),
+                    "target": str(m.get("target", "")),
+                    "mode": str(m.get("mode", "ro")),
+                }
+                for m in base_state.get("service_mounts", [])
+                if isinstance(m, dict)
+            ]
+            self._custom_services: list[dict[str, str]] = [
+                {
+                    "id": str(c.get("id", "")),
+                    "image": str(c.get("image", "")),
+                    "ports": str(c.get("ports", "")),
+                    "command": str(c.get("command", "")),
+                }
+                for c in base_state.get("custom_services", [])
+                if isinstance(c, dict)
             ]
 
         def compose(self) -> ComposeResult:
@@ -713,19 +936,65 @@ def create_wizard_app(
                             yield Button("Remove selected", id="btn-repo-rm", variant="error")
                         yield Label("Add repository", classes="section-title")
                         yield Label(
-                            "Optional workdir is a relative subfolder inside the repo to start in "
-                            "(leave empty to start at the repo root).",
+                            "Optional workdir is a relative subfolder inside the repo to start in. "
+                            "Optional mount target overrides `/workspace/<name>`. "
+                            "Optional overlay_dir is a host folder of read-only dummy/stub files mounted over matching repo paths (host repo stays untouched).",
                             classes="hint",
                         )
                         with Horizontal(classes="row"):
                             yield Input(placeholder="Host path (e.g. ~/Projects/app)", id="inp-repo-path")
                             yield Input(placeholder="Optional name", id="inp-repo-name")
                             yield Select([("rw", "rw"), ("ro", "ro")], value="rw", id="sel-repo-mode")
+                        with Horizontal(classes="row"):
+                            yield Input(placeholder="Optional mount target", id="inp-repo-mount-path")
                             yield Input(placeholder="Optional workdir", id="inp-repo-workdir")
+                            yield Input(placeholder="Optional overlay_dir (dummy files)", id="inp-repo-overlay-dir")
                             yield Button("Add", id="btn-repo-add", variant="primary")
                         yield Static("", id="repo-msg")
 
-                with TabPane("2. Agents", id="tab-agents"):
+                with TabPane("2. Mounts & Env", id="tab-mounts"):
+                    with VerticalScroll():
+                        yield Label("Extra host mounts (files or directories outside repositories)", classes="section-title")
+                        yield Label(
+                            "Pass indispensable external configs/assets (e.g. sibling folders above a repo or dev/sandbox substitutes) "
+                            "without exposing decryption passwords or unrelated host files. "
+                            "Directory mounts are automatically secret-masked unless 'Masks' is set to off.",
+                            classes="hint",
+                        )
+                        yield DataTable(id="mount-table", cursor_type="row")
+                        with Horizontal(classes="row"):
+                            yield Button("Toggle ro/rw", id="btn-mount-toggle-mode")
+                            yield Button("Cycle masks (auto/on/off)", id="btn-mount-toggle-masks")
+                            yield Button("Remove selected", id="btn-mount-rm", variant="error")
+                        yield Label("Add extra mount", classes="section-title")
+                        with Horizontal(classes="row"):
+                            yield Input(placeholder="Host path (file or dir)", id="inp-mount-source")
+                            yield Input(placeholder="Container target (e.g. /etc/app/cfg)", id="inp-mount-target")
+                            yield Select([("ro", "ro"), ("rw", "rw")], value="ro", id="sel-mount-mode")
+                            yield Select(
+                                [("auto", "auto"), ("on", "on"), ("off", "off")],
+                                value="auto",
+                                id="sel-mount-masks",
+                            )
+                            yield Input(placeholder="Optional description", id="inp-mount-desc")
+                            yield Button("Add", id="btn-mount-add", variant="primary")
+                        yield Static("", id="mount-msg")
+
+                        yield Label("Custom environment variables (non-secret only)", classes="section-title")
+                        yield Label(
+                            "Injected into the agent container (e.g. APP_CONFIG=/etc/app/sandbox.ini). "
+                            "Do NOT put real secrets or API keys here.",
+                            classes="hint",
+                        )
+                        yield DataTable(id="env-table", cursor_type="row")
+                        with Horizontal(classes="row"):
+                            yield Input(placeholder="KEY (e.g. APP_ENV)", id="inp-env-key")
+                            yield Input(placeholder="VALUE", id="inp-env-val")
+                            yield Button("Set / Update", id="btn-env-add", variant="primary")
+                            yield Button("Remove selected", id="btn-env-rm", variant="error")
+                        yield Static("", id="env-msg")
+
+                with TabPane("3. Agents", id="tab-agents"):
                     with VerticalScroll():
                         yield Label("AI agents to install in the image", classes="section-title")
                         yield Label(
@@ -760,7 +1029,7 @@ def create_wizard_app(
                                     id=f"inp-model-{aid}",
                                 )
 
-                with TabPane("3. Toolchain", id="tab-toolchain"):
+                with TabPane("4. Toolchain", id="tab-toolchain"):
                     with VerticalScroll():
                         yield Label("Toolchain presets and system packages", classes="section-title")
                         yield Label(
@@ -801,8 +1070,18 @@ def create_wizard_app(
                             placeholder="extra_npm (e.g. typescript tsx)",
                             id="inp-extra-npm",
                         )
+                        yield Input(
+                            value=str(st.get("pip_requirements", "")),
+                            placeholder="pip_requirements (paths to requirements.txt, e.g. ~/Projects/app/requirements.txt)",
+                            id="inp-pip-requirements",
+                        )
+                        yield Input(
+                            value=str(st.get("pip_extra_args", "")),
+                            placeholder="pip_extra_args (optional pip flags, e.g. --no-binary lxml,xmlsec)",
+                            id="inp-pip-extra-args",
+                        )
 
-                with TabPane("4. Services", id="tab-services"):
+                with TabPane("5. Services", id="tab-services"):
                     with VerticalScroll():
                         yield Label("Isolated sidecar services", classes="section-title")
                         yield Label(
@@ -838,7 +1117,39 @@ def create_wizard_app(
                                     id=f"inp-init-{sid}",
                                 )
 
-                with TabPane("5. Features & Resources", id="tab-features"):
+                        yield Label("Sidecar config mounts (optional)", classes="section-title")
+                        yield Label(
+                            "Mount host config files into any sidecar container (e.g. rabbitmq -> /etc/rabbitmq/rabbitmq.conf "
+                            "or /etc/rabbitmq/definitions.json; pgbouncer -> /etc/pgbouncer/pgbouncer.ini or /etc/pgbouncer/userlist.txt).",
+                            classes="hint",
+                        )
+                        yield DataTable(id="svc-mount-table", cursor_type="row")
+                        with Horizontal(classes="row"):
+                            yield Button("Remove selected", id="btn-svc-mount-rm", variant="error")
+                        with Horizontal(classes="row"):
+                            yield Input(placeholder="Service (e.g. rabbitmq, pgbouncer)", id="inp-svc-mount-service")
+                            yield Input(placeholder="Host path", id="inp-svc-mount-source")
+                            yield Input(placeholder="Container target (e.g. /etc/rabbitmq/rabbitmq.conf)", id="inp-svc-mount-target")
+                            yield Select([("ro", "ro"), ("rw", "rw")], value="ro", id="sel-svc-mount-mode")
+                            yield Button("Add", id="btn-svc-mount-add", variant="primary")
+                        yield Static("", id="svc-mount-msg")
+
+                        yield Label("Custom sidecar services (optional)", classes="section-title")
+                        yield Label(
+                            "Add any extra container image on the internal service network (forwarded to localhost inside the agent container).",
+                            classes="hint",
+                        )
+                        yield DataTable(id="custom-svc-table", cursor_type="row")
+                        with Horizontal(classes="row"):
+                            yield Button("Remove selected", id="btn-custom-svc-rm", variant="error")
+                        with Horizontal(classes="row"):
+                            yield Input(placeholder="Name (e.g. memcached)", id="inp-custom-svc-name")
+                            yield Input(placeholder="Image (e.g. docker.io/library/memcached:1.6)", id="inp-custom-svc-image")
+                            yield Input(placeholder="Ports (e.g. 11211)", id="inp-custom-svc-ports")
+                            yield Button("Add", id="btn-custom-svc-add", variant="primary")
+                        yield Static("", id="custom-svc-msg")
+
+                with TabPane("6. Features & Resources", id="tab-features"):
                     with VerticalScroll():
                         yield Label("Git mode inside container", classes="section-title")
                         yield Label(
@@ -882,7 +1193,7 @@ def create_wizard_app(
                             yield Input(value=str(st.get("pids_limit", "512")), placeholder="PIDs", id="inp-pids")
                             yield Input(value=str(st.get("tmp_size", "1g")), placeholder="TMP (e.g. 1g)", id="inp-tmp")
 
-                with TabPane("6. Network & Sandbox", id="tab-security"):
+                with TabPane("7. Network & Sandbox", id="tab-security"):
                     with VerticalScroll():
                         yield Label("Container network access", classes="section-title")
                         yield Label(
@@ -1026,7 +1337,86 @@ def create_wizard_app(
                             id="inp-sandbox-domains",
                         )
 
-                with TabPane("7. Secret Masks", id="tab-masks"):
+                with TabPane("8. SSH Access", id="tab-ssh"):
+                    with VerticalScroll():
+                        yield Label("Dedicated agent SSH identity", classes="section-title")
+                        yield Label(
+                            "Assign a dedicated SSH keypair to the agent (never your personal ~/.ssh/id_*), "
+                            "so servers can restrict its user and permissions via authorized_keys. "
+                            "Generate one with `aivory ssh-keygen [profile]`.",
+                            classes="hint",
+                        )
+                        with Horizontal(classes="switch-row"):
+                            yield Switch(
+                                value=bool(st.get("ssh_enabled", False)),
+                                id="sw-ssh-enabled",
+                            )
+                            yield Label(
+                                "Enable dedicated SSH identity inside the sandbox (installs openssh-client)",
+                                classes="switch-label",
+                            )
+                        with Horizontal(classes="row"):
+                            yield Label("Key handling mode:", classes="field-label")
+                            sm_val = str(st.get("ssh_mode", "agent"))
+                            yield Select(
+                                [
+                                    ("agent — isolated host ssh-agent (private key never enters container)", "agent"),
+                                    ("mount — read-only bind-mount of the dedicated private key", "mount"),
+                                ],
+                                value=(sm_val if sm_val in VALID_SSH_MODES else "agent"),
+                                id="sel-ssh-mode",
+                            )
+                        with Horizontal(classes="row"):
+                            yield Input(
+                                value=str(st.get("ssh_key_path", "")),
+                                placeholder="Dedicated private key path (e.g. ~/.config/aivory/ssh/default_ed25519)",
+                                id="inp-ssh-key-path",
+                            )
+                            yield Button("Generate ed25519 key", id="btn-ssh-keygen", variant="primary")
+                        yield Static("", id="ssh-msg")
+                        yield Label("Optional SSH client config & known_hosts", classes="section-title")
+                        yield Label(
+                            "Sanitized before mounting: IdentityFile/ForwardAgent/LocalCommand are stripped and "
+                            "config.d/ Includes are rewritten safely.",
+                            classes="hint",
+                        )
+                        yield Input(
+                            value=str(st.get("ssh_config_path", "")),
+                            placeholder="Optional ssh_config file (e.g. ~/.ssh/config)",
+                            id="inp-ssh-config-path",
+                        )
+                        yield Input(
+                            value=str(st.get("ssh_config_d_dir", "")),
+                            placeholder="Optional ssh config.d directory (e.g. ~/.ssh/config.d)",
+                            id="inp-ssh-config-d",
+                        )
+                        yield Input(
+                            value=str(st.get("ssh_known_hosts_path", "")),
+                            placeholder="Optional known_hosts file (e.g. ~/.ssh/known_hosts)",
+                            id="inp-ssh-known-hosts",
+                        )
+                        with Horizontal(classes="row"):
+                            yield Label("StrictHostKeyChecking:", classes="field-label")
+                            shc_val = str(st.get("ssh_strict_host_key_checking", "accept-new"))
+                            yield Select(
+                                [("accept-new", "accept-new"), ("yes", "yes")],
+                                value=(shc_val if shc_val in VALID_SSH_HOST_CHECKING else "accept-new"),
+                                id="sel-ssh-host-checking",
+                            )
+                        yield Label("Allowed SSH hosts for restricted/Squid mode (optional)", classes="section-title")
+                        yield Label(
+                            "When direct internet access is OFF (or `--squid` is used), only hosts/aliases listed here "
+                            "(space- or comma-separated, e.g. `staging prod-ro 10.0.0.5:2222`) are reachable via an allowlisted host tunnel.",
+                            classes="hint",
+                        )
+                        yield Input(
+                            value=str(st.get("ssh_allowed_hosts", "")),
+                            placeholder="Allowed SSH hosts/aliases (e.g. staging deploy-host:2222)",
+                            id="inp-ssh-allowed-hosts",
+                        )
+                        yield Static("", id="ssh-warn", classes="warn-box")
+
+                with TabPane("9. Secret Masks", id="tab-masks"):
                     with VerticalScroll():
                         raw_d = st.get("selected_mask_dirs")
                         raw_f = st.get("selected_mask_files")
@@ -1099,7 +1489,7 @@ def create_wizard_app(
                             id="inp-mask-extra-paths",
                         )
 
-                with TabPane("8. Summary", id="tab-summary"):
+                with TabPane("10. Summary", id="tab-summary"):
                     with VerticalScroll():
                         yield Static("", id="summary-text")
                         yield Static("", id="summary-status")
@@ -1115,8 +1505,20 @@ def create_wizard_app(
 
         def on_mount(self) -> None:
             table = self.query_one("#repo-table", DataTable)
-            table.add_columns("Name", "Path", "Mode", "Workdir")
+            table.add_columns("Name", "Path", "Mode", "Workdir", "Mount target", "Overlay dir")
             self._refresh_repo_table()
+            mtable = self.query_one("#mount-table", DataTable)
+            mtable.add_columns("Source", "Target", "Mode", "Masks", "Description")
+            self._refresh_mount_table()
+            etable = self.query_one("#env-table", DataTable)
+            etable.add_columns("Key", "Value")
+            self._refresh_env_table()
+            smtable = self.query_one("#svc-mount-table", DataTable)
+            smtable.add_columns("Service", "Host path", "Container target", "Mode")
+            self._refresh_svc_mount_table()
+            cstable = self.query_one("#custom-svc-table", DataTable)
+            cstable.add_columns("Name", "Image", "Ports")
+            self._refresh_custom_svc_table()
             target_tab = str(self._init_state.get("active_tab", "tab-repos"))
             if target_tab in TAB_IDS:
                 self.query_one("#tabs", TabbedContent).active = target_tab
@@ -1133,7 +1535,51 @@ def create_wizard_app(
             for idx, r in enumerate(self._repos):
                 p = r.get("path", "")
                 rname = r.get("name", "") or (Path(p.rstrip("/")).name if p.rstrip("/") else "")
-                table.add_row(rname, p, r.get("mode", "rw"), r.get("workdir", "") or "-", key=str(idx))
+                mtarget = r.get("mount_path", "") or (f"/workspace/{rname}" if rname else "-")
+                ovdir = r.get("overlay_dir", "") or "-"
+                table.add_row(rname, p, r.get("mode", "rw"), r.get("workdir", "") or "-", mtarget, ovdir, key=str(idx))
+
+        def _refresh_mount_table(self) -> None:
+            table = self.query_one("#mount-table", DataTable)
+            table.clear()
+            for idx, m in enumerate(self._mounts):
+                table.add_row(
+                    m.get("source", ""),
+                    m.get("target", ""),
+                    m.get("mode", "ro"),
+                    m.get("apply_masks", "auto"),
+                    m.get("description", "") or "-",
+                    key=str(idx),
+                )
+
+        def _refresh_env_table(self) -> None:
+            table = self.query_one("#env-table", DataTable)
+            table.clear()
+            for k in sorted(self._env):
+                table.add_row(k, self._env[k], key=k)
+
+        def _refresh_svc_mount_table(self) -> None:
+            table = self.query_one("#svc-mount-table", DataTable)
+            table.clear()
+            for idx, m in enumerate(self._service_mounts):
+                table.add_row(
+                    m.get("service", ""),
+                    m.get("source", ""),
+                    m.get("target", ""),
+                    m.get("mode", "ro"),
+                    key=str(idx),
+                )
+
+        def _refresh_custom_svc_table(self) -> None:
+            table = self.query_one("#custom-svc-table", DataTable)
+            table.clear()
+            for idx, c in enumerate(self._custom_services):
+                table.add_row(
+                    c.get("id", ""),
+                    c.get("image", ""),
+                    c.get("ports", ""),
+                    key=str(idx),
+                )
 
         def _collect_state(self) -> dict[str, Any]:
             tabs = self.query_one("#tabs", TabbedContent)
@@ -1142,6 +1588,8 @@ def create_wizard_app(
                 "active_tab": tabs.active if tabs.active in TAB_IDS else "tab-repos",
                 "name": self.query_one("#inp-name", Input).value,
                 "repos": [dict(r) for r in self._repos],
+                "mounts": [dict(m) for m in self._mounts],
+                "env": dict(self._env),
                 "selected_agents": list(self.query_one("#list-agents", SelectionList).selected),
                 "default_agent": str(sel_def) if sel_def is not None else "claude",
                 "agent_models": {
@@ -1157,12 +1605,16 @@ def create_wizard_app(
                 "extra_apt": self.query_one("#inp-extra-apt", Input).value,
                 "extra_pip": self.query_one("#inp-extra-pip", Input).value,
                 "extra_npm": self.query_one("#inp-extra-npm", Input).value,
+                "pip_requirements": self.query_one("#inp-pip-requirements", Input).value,
+                "pip_extra_args": self.query_one("#inp-pip-extra-args", Input).value,
                 "selected_services": list(self.query_one("#list-services", SelectionList).selected),
                 "service_init_dirs": {
                     sid: self.query_one(f"#inp-init-{sid}", Input).value
                     for sid, spec in SERVICES.items()
                     if spec.supports_init_dir
                 },
+                "service_mounts": [dict(m) for m in self._service_mounts],
+                "custom_services": [dict(c) for c in self._custom_services],
                 "selected_features": list(self.query_one("#list-features", SelectionList).selected),
                 "git_mode": (
                     str(self.query_one("#sel-git-mode", Select).value)
@@ -1204,6 +1656,22 @@ def create_wizard_app(
                 "sandbox_network_access": self.query_one("#sw-sandbox-net", Switch).value,
                 "sandbox_allowed_domains": self.query_one("#inp-sandbox-domains", Input).value,
                 "sandbox_allow_local_binding": self.query_one("#sw-sandbox-local-bind", Switch).value,
+                "ssh_enabled": self.query_one("#sw-ssh-enabled", Switch).value,
+                "ssh_mode": (
+                    str(self.query_one("#sel-ssh-mode", Select).value)
+                    if self.query_one("#sel-ssh-mode", Select).value is not None
+                    else "agent"
+                ),
+                "ssh_key_path": self.query_one("#inp-ssh-key-path", Input).value,
+                "ssh_config_path": self.query_one("#inp-ssh-config-path", Input).value,
+                "ssh_config_d_dir": self.query_one("#inp-ssh-config-d", Input).value,
+                "ssh_known_hosts_path": self.query_one("#inp-ssh-known-hosts", Input).value,
+                "ssh_strict_host_key_checking": (
+                    str(self.query_one("#sel-ssh-host-checking", Select).value)
+                    if self.query_one("#sel-ssh-host-checking", Select).value is not None
+                    else "accept-new"
+                ),
+                "ssh_allowed_hosts": self.query_one("#inp-ssh-allowed-hosts", Input).value,
             }
 
         def _collect_profile(self) -> Profile:
@@ -1224,9 +1692,22 @@ def create_wizard_app(
                 if on_reset_draft is not None:
                     on_reset_draft()
                 self._repos = [dict(r) for r in fresh["repos"]]
+                self._mounts = [dict(m) for m in fresh["mounts"]]
+                self._env = dict(fresh["env"])
+                self._service_mounts = []
+                self._custom_services = []
                 self.query_one("#inp-name", Input).value = fresh["name"]
                 self.query_one("#repo-msg", Static).update("Draft reset to defaults.")
+                self.query_one("#mount-msg", Static).update("")
+                self.query_one("#env-msg", Static).update("")
+                self.query_one("#ssh-msg", Static).update("")
+                self.query_one("#svc-mount-msg", Static).update("")
+                self.query_one("#custom-svc-msg", Static).update("")
                 self._refresh_repo_table()
+                self._refresh_mount_table()
+                self._refresh_env_table()
+                self._refresh_svc_mount_table()
+                self._refresh_custom_svc_table()
 
                 def _reset_list(widget_id: str, selected: list[str]) -> None:
                     w = self.query_one(widget_id, SelectionList)
@@ -1249,6 +1730,8 @@ def create_wizard_app(
                 self.query_one("#inp-extra-apt", Input).value = ""
                 self.query_one("#inp-extra-pip", Input).value = ""
                 self.query_one("#inp-extra-npm", Input).value = ""
+                self.query_one("#inp-pip-requirements", Input).value = ""
+                self.query_one("#inp-pip-extra-args", Input).value = ""
 
                 _reset_list("#list-services", fresh["selected_services"])
                 for sid in fresh["service_init_dirs"]:
@@ -1284,6 +1767,14 @@ def create_wizard_app(
                 self.query_one("#sw-sandbox-net", Switch).value = fresh["sandbox_network_access"]
                 self.query_one("#inp-sandbox-domains", Input).value = fresh["sandbox_allowed_domains"]
                 self.query_one("#sw-sandbox-local-bind", Switch).value = fresh["sandbox_allow_local_binding"]
+                self.query_one("#sw-ssh-enabled", Switch).value = fresh["ssh_enabled"]
+                self.query_one("#sel-ssh-mode", Select).value = fresh["ssh_mode"]
+                self.query_one("#inp-ssh-key-path", Input).value = fresh["ssh_key_path"]
+                self.query_one("#inp-ssh-config-path", Input).value = fresh["ssh_config_path"]
+                self.query_one("#inp-ssh-config-d", Input).value = fresh["ssh_config_d_dir"]
+                self.query_one("#inp-ssh-known-hosts", Input).value = fresh["ssh_known_hosts_path"]
+                self.query_one("#sel-ssh-host-checking", Select).value = fresh["ssh_strict_host_key_checking"]
+                self.query_one("#inp-ssh-allowed-hosts", Input).value = fresh["ssh_allowed_hosts"]
 
                 self.query_one("#tabs", TabbedContent).active = "tab-repos"
                 self._refresh_summary()
@@ -1295,6 +1786,25 @@ def create_wizard_app(
             errs = p.validate()
             port_errs = [e for e in errs if "Port conflict" in e]
             self.query_one("#svc-warn", Static).update("\n".join(port_errs))
+
+            ssh_warns: list[str] = []
+            if p.ssh.enabled and not p.network.internet_access and not p.ssh.allowed_hosts:
+                ssh_warns.append(
+                    "Warning: direct internet access is OFF and ssh.allowed_hosts is empty — "
+                    "outbound SSH will be blocked unless you list allowed hosts/aliases above or enable direct internet."
+                )
+            if p.ssh.enabled and not p.ssh.key_path.strip():
+                ssh_warns.append(
+                    "SSH private key path is required (enter a path or click 'Generate ed25519 key')."
+                )
+            elif p.ssh.enabled and p.ssh.key_path.strip():
+                kp = Path(p.ssh.key_path).expanduser()
+                if not kp.is_file():
+                    ssh_warns.append(
+                        f"Warning: SSH private key '{kp}' does not exist yet "
+                        f"(click 'Generate ed25519 key' above or run `aivory ssh-keygen {p.name}`)."
+                    )
+            self.query_one("#ssh-warn", Static).update("\n".join(ssh_warns))
 
             lines = [
                 f"Profile: {p.name}",
@@ -1326,10 +1836,17 @@ def create_wizard_app(
                         else ""
                     )
                 ),
+                f"SSH: {'enabled (' + p.ssh.mode + ')' if p.ssh.enabled else 'disabled'}",
                 f"Repositories ({len(p.repos)}):",
             ]
             for r in p.repos:
-                lines.append(f"  - {r.resolved_name()} [{r.mode}] {r.path}")
+                lines.append(f"  - {r.resolved_name()} [{r.mode}] {r.path} -> {r.resolved_mount_path()}")
+            if p.mounts:
+                lines.append(f"Extra mounts ({len(p.mounts)}):")
+                for m in p.mounts:
+                    lines.append(f"  - {m.source} -> {m.resolved_target()} [{m.mode}]")
+            if p.env:
+                lines.append(f"Custom env keys: {', '.join(sorted(p.env))}")
             lines.append("\nEnabled commands:")
             for cmd_str, desc in available_commands_for_profile(p):
                 lines.append(f"  - {cmd_str}: {desc}")
@@ -1352,16 +1869,40 @@ def create_wizard_app(
             self._save_draft_now()
 
         def on_input_changed(self, event: Input.Changed) -> None:
-            if self._wizard_mounted and event.input.id not in ("inp-repo-path", "inp-repo-name", "inp-repo-workdir"):
+            transient_inputs = {
+                "inp-repo-path",
+                "inp-repo-name",
+                "inp-repo-workdir",
+                "inp-repo-mount-path",
+                "inp-repo-overlay-dir",
+                "inp-mount-source",
+                "inp-mount-target",
+                "inp-mount-desc",
+                "inp-env-key",
+                "inp-env-val",
+                "inp-svc-mount-service",
+                "inp-svc-mount-source",
+                "inp-svc-mount-target",
+                "inp-custom-svc-name",
+                "inp-custom-svc-image",
+                "inp-custom-svc-ports",
+            }
+            if self._wizard_mounted and event.input.id not in transient_inputs:
                 self._save_draft_now()
 
         def on_switch_changed(self, event: Switch.Changed) -> None:
             if self._wizard_mounted and not self._suppress_draft:
+                if event.switch.id == "sw-ssh-enabled" and event.value:
+                    kp_inp = self.query_one("#inp-ssh-key-path", Input)
+                    if not kp_inp.value.strip():
+                        pname = self.query_one("#inp-name", Input).value.strip() or default_name
+                        kp_inp.value = str(default_ssh_key_path(pname, config_dir()))
                 self._refresh_summary()
                 self._save_draft_now()
 
         def on_select_changed(self, event: Select.Changed) -> None:
-            if self._wizard_mounted and not self._suppress_draft and event.select.id != "sel-repo-mode":
+            transient_selects = {"sel-repo-mode", "sel-mount-mode", "sel-mount-masks", "sel-svc-mount-mode"}
+            if self._wizard_mounted and not self._suppress_draft and event.select.id not in transient_selects:
                 self._refresh_summary()
                 self._save_draft_now()
 
@@ -1381,18 +1922,194 @@ def create_wizard_app(
                 name = self.query_one("#inp-repo-name", Input).value.strip()
                 mode_val = self.query_one("#sel-repo-mode", Select).value
                 workdir = self.query_one("#inp-repo-workdir", Input).value.strip()
+                mount_path = self.query_one("#inp-repo-mount-path", Input).value.strip()
+                raw_overlay = self.query_one("#inp-repo-overlay-dir", Input).value.strip()
+                overlay_dir = str(Path(raw_overlay).expanduser()) if raw_overlay else ""
                 self._repos.append(
                     {
                         "path": str(resolved),
                         "name": name,
                         "mode": str(mode_val) if mode_val else "rw",
                         "workdir": workdir,
+                        "mount_path": mount_path,
+                        "overlay_dir": overlay_dir,
                     }
                 )
                 self.query_one("#inp-repo-path", Input).value = ""
                 self.query_one("#inp-repo-name", Input).value = ""
                 self.query_one("#inp-repo-workdir", Input).value = ""
+                self.query_one("#inp-repo-mount-path", Input).value = ""
+                self.query_one("#inp-repo-overlay-dir", Input).value = ""
                 self._refresh_repo_table()
+                self._refresh_summary()
+                self._save_draft_now()
+            elif bid == "btn-mount-add":
+                raw_src = self.query_one("#inp-mount-source", Input).value.strip()
+                raw_tgt = self.query_one("#inp-mount-target", Input).value.strip()
+                msg = self.query_one("#mount-msg", Static)
+                if not raw_src or not raw_tgt:
+                    msg.update("Please enter both host source path and container target path.")
+                    return
+                resolved_src = Path(raw_src).expanduser()
+                if not resolved_src.exists():
+                    msg.update(f"Warning: source '{resolved_src}' does not exist yet.")
+                else:
+                    msg.update("")
+                m_mode = self.query_one("#sel-mount-mode", Select).value
+                m_masks = self.query_one("#sel-mount-masks", Select).value
+                m_desc = self.query_one("#inp-mount-desc", Input).value.strip()
+                self._mounts.append(
+                    {
+                        "source": str(resolved_src),
+                        "target": raw_tgt,
+                        "mode": str(m_mode) if m_mode else "ro",
+                        "apply_masks": str(m_masks) if m_masks else "auto",
+                        "description": m_desc,
+                    }
+                )
+                self.query_one("#inp-mount-source", Input).value = ""
+                self.query_one("#inp-mount-target", Input).value = ""
+                self.query_one("#inp-mount-desc", Input).value = ""
+                self._refresh_mount_table()
+                self._refresh_summary()
+                self._save_draft_now()
+            elif bid == "btn-mount-rm":
+                table = self.query_one("#mount-table", DataTable)
+                if self._mounts and table.cursor_row < len(self._mounts):
+                    self._mounts.pop(table.cursor_row)
+                    self._refresh_mount_table()
+                    self._refresh_summary()
+                    self._save_draft_now()
+            elif bid == "btn-mount-toggle-mode":
+                table = self.query_one("#mount-table", DataTable)
+                if self._mounts and table.cursor_row < len(self._mounts):
+                    m = self._mounts[table.cursor_row]
+                    m["mode"] = "rw" if m.get("mode") == "ro" else "ro"
+                    self._refresh_mount_table()
+                    self._refresh_summary()
+                    self._save_draft_now()
+            elif bid == "btn-mount-toggle-masks":
+                table = self.query_one("#mount-table", DataTable)
+                if self._mounts and table.cursor_row < len(self._mounts):
+                    m = self._mounts[table.cursor_row]
+                    cycle = {"auto": "on", "on": "off", "off": "auto"}
+                    m["apply_masks"] = cycle.get(m.get("apply_masks", "auto"), "auto")
+                    self._refresh_mount_table()
+                    self._refresh_summary()
+                    self._save_draft_now()
+            elif bid == "btn-env-add":
+                ek = self.query_one("#inp-env-key", Input).value.strip()
+                ev = self.query_one("#inp-env-val", Input).value
+                emsg = self.query_one("#env-msg", Static)
+                if not ek:
+                    emsg.update("Please enter a variable name.")
+                    return
+                emsg.update("")
+                self._env[ek] = ev
+                self.query_one("#inp-env-key", Input).value = ""
+                self.query_one("#inp-env-val", Input).value = ""
+                self._refresh_env_table()
+                self._refresh_summary()
+                self._save_draft_now()
+            elif bid == "btn-env-rm":
+                table = self.query_one("#env-table", DataTable)
+                keys = sorted(self._env)
+                if keys and table.cursor_row < len(keys):
+                    self._env.pop(keys[table.cursor_row], None)
+                    self._refresh_env_table()
+                    self._refresh_summary()
+                    self._save_draft_now()
+            elif bid == "btn-svc-mount-add":
+                svc_id = self.query_one("#inp-svc-mount-service", Input).value.strip()
+                raw_src = self.query_one("#inp-svc-mount-source", Input).value.strip()
+                raw_tgt = self.query_one("#inp-svc-mount-target", Input).value.strip()
+                m_mode = self.query_one("#sel-svc-mount-mode", Select).value
+                msg = self.query_one("#svc-mount-msg", Static)
+                if not svc_id or not raw_src or not raw_tgt:
+                    msg.update("Please enter service name, host path, and container target.")
+                    return
+                resolved_src = Path(raw_src).expanduser()
+                if not resolved_src.exists():
+                    msg.update(f"Warning: '{resolved_src}' does not exist yet (create it before launching).")
+                else:
+                    msg.update("")
+                self._service_mounts.append(
+                    {
+                        "service": svc_id,
+                        "source": str(resolved_src),
+                        "target": raw_tgt,
+                        "mode": str(m_mode) if m_mode else "ro",
+                    }
+                )
+                self.query_one("#inp-svc-mount-source", Input).value = ""
+                self.query_one("#inp-svc-mount-target", Input).value = ""
+                self._refresh_svc_mount_table()
+                self._refresh_summary()
+                self._save_draft_now()
+            elif bid == "btn-svc-mount-rm":
+                table = self.query_one("#svc-mount-table", DataTable)
+                if self._service_mounts and table.cursor_row < len(self._service_mounts):
+                    self._service_mounts.pop(table.cursor_row)
+                    self._refresh_svc_mount_table()
+                    self._refresh_summary()
+                    self._save_draft_now()
+            elif bid == "btn-custom-svc-add":
+                cs_id = self.query_one("#inp-custom-svc-name", Input).value.strip()
+                cs_img = self.query_one("#inp-custom-svc-image", Input).value.strip()
+                cs_ports = self.query_one("#inp-custom-svc-ports", Input).value.strip()
+                cmsg = self.query_one("#custom-svc-msg", Static)
+                if not cs_id or not cs_img or not cs_ports:
+                    cmsg.update("Please enter service name, container image, and port(s).")
+                    return
+                cmsg.update("")
+                self._custom_services.append(
+                    {"id": cs_id, "image": cs_img, "ports": cs_ports, "command": ""}
+                )
+                self.query_one("#inp-custom-svc-name", Input).value = ""
+                self.query_one("#inp-custom-svc-image", Input).value = ""
+                self.query_one("#inp-custom-svc-ports", Input).value = ""
+                self._refresh_custom_svc_table()
+                self._refresh_summary()
+                self._save_draft_now()
+            elif bid == "btn-custom-svc-rm":
+                table = self.query_one("#custom-svc-table", DataTable)
+                if self._custom_services and table.cursor_row < len(self._custom_services):
+                    self._custom_services.pop(table.cursor_row)
+                    self._refresh_custom_svc_table()
+                    self._refresh_summary()
+                    self._save_draft_now()
+            elif bid == "btn-ssh-keygen":
+                pname = self.query_one("#inp-name", Input).value.strip() or default_name
+                kp_inp = self.query_one("#inp-ssh-key-path", Input)
+                raw_kp = kp_inp.value.strip()
+                dest = (
+                    Path(raw_kp).expanduser()
+                    if raw_kp
+                    else default_ssh_key_path(pname, config_dir())
+                )
+                ssh_msg = self.query_one("#ssh-msg", Static)
+                if dest.is_file():
+                    kp_inp.value = str(dest)
+                    pub_p = Path(str(dest) + ".pub")
+                    pub_line = pub_p.read_text(encoding="utf-8", errors="replace").strip() if pub_p.is_file() else ""
+                    ssh_msg.update(
+                        f"Using existing SSH key at {dest}"
+                        + (f"\nPublic key: {pub_line}" if pub_line else "")
+                    )
+                else:
+                    try:
+                        priv_p, pub_p = generate_ssh_keypair(
+                            dest,
+                            comment=f"aivory-{pname}",
+                            passphrase=False,
+                            force=False,
+                        )
+                        kp_inp.value = str(priv_p)
+                        self.query_one("#sw-ssh-enabled", Switch).value = True
+                        pub_line = pub_p.read_text(encoding="utf-8", errors="replace").strip()
+                        ssh_msg.update(f"Generated {priv_p}\nPublic key (add to authorized_keys): {pub_line}")
+                    except Exception as exc:
+                        ssh_msg.update(f"Error generating key: {exc}")
                 self._refresh_summary()
                 self._save_draft_now()
             elif bid == "btn-repo-rm":

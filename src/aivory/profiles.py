@@ -35,6 +35,11 @@ def profiles_dir() -> Path:
     return config_dir() / "profiles"
 
 
+def configs_dir(profile_name: str | None = None) -> Path:
+    base = config_dir() / "configs"
+    return base / profile_name if profile_name else base
+
+
 def _profile_path(name: str) -> Path:
     return profiles_dir() / f"{name}.toml"
 

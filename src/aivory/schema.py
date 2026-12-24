@@ -22,6 +22,60 @@ PROFILE_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 REPO_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 VALID_APPROVAL_POLICIES = ("on-request", "untrusted", "never")
 VALID_GIT_MODES = ("session", "log-only", "host-ro", "host-rw", "none")
+VALID_SSH_MODES = ("agent", "mount")
+VALID_SSH_HOST_CHECKING = ("yes", "accept-new")
+ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+FORBIDDEN_MOUNT_TARGETS = (
+    "/opt/aivory",
+    "/etc/aivory",
+    "/etc/claude-code",
+    "/etc/codex",
+    "/etc/antigravity",
+    "/home/agent/.aivory",
+    "/var/lib/aivory-ssh",
+    "/var/lib/aivory-memory",
+    "/var/lib/aivory-clipboard",
+    "/var/lib/aivory-browser",
+    "/var/log/aivory",
+    "/proc",
+    "/sys",
+    "/dev",
+)
+PROTECTED_ENV_KEYS = frozenset({
+    "HOME",
+    "PATH",
+    "AGENT",
+    "MODEL",
+    "EFFORT",
+    "HTTPS_PROXY",
+    "HTTP_PROXY",
+    "https_proxy",
+    "http_proxy",
+    "NO_PROXY",
+    "no_proxy",
+    "SSH_AUTH_SOCK",
+    "DISPLAY",
+    "ANTHROPIC_API_KEY",
+    "OPENAI_API_KEY",
+    "GEMINI_API_KEY",
+})
+
+
+def _norm_posix_target(target: str) -> str:
+    stripped = target.strip()
+    if stripped == "/":
+        return "/"
+    return "/" + stripped.strip("/")
+
+
+def _is_forbidden_target(target: str) -> bool:
+    norm = _norm_posix_target(target)
+    if norm == "/":
+        return True
+    for pfx in FORBIDDEN_MOUNT_TARGETS:
+        if norm == pfx or norm.startswith(pfx + "/"):
+            return True
+    return False
 
 
 class ValidationError(ValueError):
@@ -39,6 +93,8 @@ class RepoConfig:
     name: str = ""
     mode: str = "rw"  # "rw" | "ro"
     workdir: str = ""
+    mount_path: str = ""
+    overlay_dir: str = ""
     mask_extra_dir_names: list[str] = field(default_factory=list)
     mask_extra_dirs: list[str] = field(default_factory=list)
     mask_extra_file_names: list[str] = field(default_factory=list)
@@ -53,6 +109,35 @@ class RepoConfig:
             return self.name
         stripped = self.path.rstrip("/")
         return Path(stripped).name if stripped else ""
+
+    def resolved_mount_path(self) -> str:
+        if self.mount_path.strip():
+            return _norm_posix_target(self.mount_path)
+        return f"/workspace/{self.resolved_name()}"
+
+
+@dataclass
+class MountConfig:
+    source: str
+    target: str
+    mode: str = "ro"  # "ro" | "rw"
+    apply_masks: bool | None = None
+    description: str = ""
+
+    def resolved_target(self) -> str:
+        return _norm_posix_target(self.target)
+
+
+@dataclass
+class SshConfig:
+    enabled: bool = False
+    mode: str = "agent"  # "agent" | "mount"
+    key_path: str = ""
+    config_path: str = ""
+    config_d_dir: str = ""
+    known_hosts_path: str = ""
+    strict_host_key_checking: str = "accept-new"  # "yes" | "accept-new"
+    allowed_hosts: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -70,7 +155,36 @@ class ToolchainConfig:
     extra_apt: list[str] = field(default_factory=list)
     extra_pip: list[str] = field(default_factory=list)
     extra_npm: list[str] = field(default_factory=list)
+    pip_requirements: list[str] = field(default_factory=list)
+    pip_extra_args: list[str] = field(default_factory=list)
     dockerfile_snippet: str = ""
+
+
+def parse_service_mount(spec: str) -> tuple[str, str, str]:
+    """Parse 'host_path:container_path[:ro|rw]' into (host_path, container_path, mode)."""
+    raw = spec.strip()
+    if not raw or "'" in raw or "\n" in raw or "\t" in raw:
+        raise ValueError(f"invalid mount '{spec}': must be non-empty without quotes, newlines, or tabs.")
+    parts = raw.split(":")
+    if len(parts) == 2:
+        host_p, cont_p = parts
+        mode = "ro"
+    elif len(parts) == 3 and parts[2] in ("ro", "rw"):
+        host_p, cont_p, mode = parts
+    else:
+        raise ValueError(
+            f"invalid mount '{spec}': expected 'host_path:container_path[:ro|rw]'."
+        )
+    host_p = host_p.strip()
+    cont_p = cont_p.strip()
+    if not host_p:
+        raise ValueError(f"invalid mount '{spec}': host path cannot be empty.")
+    cp = PurePosixPath(cont_p)
+    if not cp.is_absolute() or ".." in cp.parts:
+        raise ValueError(
+            f"invalid mount '{spec}': container target '{cont_p}' must be absolute without '..'."
+        )
+    return host_p, cont_p, mode
 
 
 @dataclass
@@ -84,6 +198,9 @@ class ServiceConfig:
     databases: list[str] = field(default_factory=list)
     init_dir: str = ""
     env: dict[str, str] = field(default_factory=dict)
+    ports: list[int] = field(default_factory=list)
+    mounts: list[str] = field(default_factory=list)
+    command: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -190,6 +307,9 @@ class Profile:
     features: FeaturesConfig = field(default_factory=FeaturesConfig)
     network: NetworkConfig = field(default_factory=NetworkConfig)
     sandbox: SandboxConfig = field(default_factory=SandboxConfig)
+    mounts: list[MountConfig] = field(default_factory=list)
+    env: dict[str, str] = field(default_factory=dict)
+    ssh: SshConfig = field(default_factory=SshConfig)
 
     def with_squid_override(self) -> Profile:
         """Return a copy of this profile with egress restricted via Squid."""
@@ -296,10 +416,11 @@ class Profile:
 
     def service_port_mappings(self, svc_id: str) -> list[tuple[int, int]]:
         """Return list of (local_port, container_port) for a service."""
-        spec = SERVICES[svc_id]
+        spec = SERVICES.get(svc_id)
         cfg = self.services.get(svc_id, ServiceConfig())
+        base_ports = list(cfg.ports) if cfg.ports else (list(spec.ports) if spec else [])
         mappings: list[tuple[int, int]] = []
-        for idx, cport in enumerate(spec.ports):
+        for idx, cport in enumerate(base_ports):
             if idx == 0 and cfg.local_port is not None:
                 lport = cfg.local_port
             elif str(cport) in cfg.extra_ports:
@@ -312,8 +433,6 @@ class Profile:
     def effective_forwards(self) -> list[str]:
         forwards: list[str] = []
         for sid in self.enabled_services():
-            if sid not in SERVICES:
-                continue
             for lport, cport in self.service_port_mappings(sid):
                 forwards.append(f"{lport}:{sid}:{cport}")
         return forwards
@@ -340,6 +459,7 @@ class Profile:
         if not self.repos:
             errors.append("At least one repository must be configured.")
         seen_names: set[str] = set()
+        seen_repo_targets: set[str] = set()
         for idx, repo in enumerate(self.repos):
             label = f"repos[{idx}]"
             if not repo.path:
@@ -363,6 +483,61 @@ class Profile:
                     errors.append(
                         f"{label}: workdir '{repo.workdir}' must be relative without '..'."
                     )
+            if repo.mount_path:
+                mp_raw = repo.mount_path.strip()
+                mp = PurePosixPath(mp_raw)
+                if "'" in mp_raw or "\n" in mp_raw or "\t" in mp_raw:
+                    errors.append(f"{label}: mount_path must not contain quotes, newlines, or tabs.")
+                elif not mp.is_absolute() or ".." in mp.parts:
+                    errors.append(f"{label}: mount_path '{repo.mount_path}' must be an absolute path without '..'.")
+                elif _is_forbidden_target(mp_raw):
+                    errors.append(f"{label}: mount_path '{repo.mount_path}' points to a protected sandbox path.")
+            if repo.overlay_dir and ("'" in repo.overlay_dir or "\n" in repo.overlay_dir or "\t" in repo.overlay_dir):
+                errors.append(f"{label}: overlay_dir must not contain quotes, newlines, or tabs.")
+            rmp = repo.resolved_mount_path()
+            if rmp in seen_repo_targets:
+                errors.append(f"{label}: duplicate repository mount_path '{rmp}'.")
+            else:
+                seen_repo_targets.add(rmp)
+
+        seen_mount_targets: set[str] = set()
+        for idx, m in enumerate(self.mounts):
+            mlabel = f"mounts[{idx}]"
+            if not m.source.strip():
+                errors.append(f"{mlabel}: source cannot be empty.")
+            elif "'" in m.source or "\n" in m.source or "\t" in m.source:
+                errors.append(f"{mlabel}: source must not contain quotes, newlines, or tabs.")
+            t_raw = m.target.strip()
+            if not t_raw:
+                errors.append(f"{mlabel}: target cannot be empty.")
+            elif "'" in t_raw or "\n" in t_raw or "\t" in t_raw:
+                errors.append(f"{mlabel}: target must not contain quotes, newlines, or tabs.")
+            else:
+                tp = PurePosixPath(t_raw)
+                if not tp.is_absolute() or ".." in tp.parts:
+                    errors.append(f"{mlabel}: target '{m.target}' must be an absolute path without '..'.")
+                elif _is_forbidden_target(t_raw):
+                    errors.append(f"{mlabel}: target '{m.target}' points to a protected sandbox path.")
+                else:
+                    rt = m.resolved_target()
+                    if rt in seen_mount_targets:
+                        errors.append(f"{mlabel}: duplicate mount target '{rt}'.")
+                    elif rt in seen_repo_targets:
+                        errors.append(f"{mlabel}: target '{rt}' collides with a repository mount_path.")
+                    else:
+                        seen_mount_targets.add(rt)
+            if m.mode not in ("rw", "ro"):
+                errors.append(f"{mlabel}: mode must be 'rw' or 'ro', got '{m.mode}'.")
+            if "\n" in m.description or "\t" in m.description:
+                errors.append(f"{mlabel}: description must not contain newlines or tabs.")
+
+        for k, v in self.env.items():
+            if not ENV_KEY_RE.match(k):
+                errors.append(f"env.{k}: invalid environment variable name.")
+            elif k in PROTECTED_ENV_KEYS or k.startswith("AIVORY_"):
+                errors.append(f"env.{k}: protected environment variable cannot be overridden.")
+            if "\n" in v or "\x00" in v:
+                errors.append(f"env.{k}: value must not contain newlines or null bytes.")
 
         for tc_id in self.toolchain.enabled:
             if tc_id not in TOOLCHAINS:
@@ -370,16 +545,42 @@ class Profile:
         for tc_id in self.toolchain.versions:
             if tc_id not in TOOLCHAINS:
                 errors.append(f"Unknown toolchain version key '{tc_id}'.")
+        for req_p in self.toolchain.pip_requirements:
+            if not req_p.strip() or "'" in req_p or "\n" in req_p or "\t" in req_p:
+                errors.append(f"toolchain.pip_requirements: '{req_p}' must be non-empty without quotes, newlines, or tabs.")
+        for arg in self.toolchain.pip_extra_args:
+            if "\n" in arg or "\t" in arg:
+                errors.append(f"toolchain.pip_extra_args: '{arg}' must not contain newlines or tabs.")
 
         used_ports: dict[int, str] = {}
         for sid, cfg in self.services.items():
-            if sid not in SERVICES:
-                errors.append(f"Unknown service '{sid}'.")
-                continue
+            is_builtin = sid in SERVICES
+            if not is_builtin:
+                if not PROFILE_NAME_RE.match(sid) or sid in AGENTS or sid == "browser-view" or sid.startswith("proxy-"):
+                    errors.append(f"services.{sid}: invalid custom service name.")
+                    continue
+                if not cfg.image.strip():
+                    errors.append(
+                        f"Unknown service '{sid}' (set 'image' and 'ports' to define a custom sidecar)."
+                    )
+                    continue
             if cfg.init_dir and ("'" in cfg.init_dir or "\n" in cfg.init_dir):
                 errors.append(f"services.{sid}: init_dir must not contain quotes or newlines.")
+            for mspec in cfg.mounts:
+                try:
+                    parse_service_mount(mspec)
+                except ValueError as exc:
+                    errors.append(f"services.{sid}: {exc}")
+            for pnum in cfg.ports:
+                if not (1 <= pnum <= 65535):
+                    errors.append(f"services.{sid}: invalid port {pnum} (expected 1..65535).")
+            for ctok in cfg.command:
+                if "'" in ctok or "\n" in ctok:
+                    errors.append(f"services.{sid}: command args must not contain quotes or newlines.")
             if not cfg.enabled:
                 continue
+            if not is_builtin and not cfg.ports:
+                errors.append(f"services.{sid}: custom service requires at least one port in 'ports'.")
             for lport, _cport in self.service_port_mappings(sid):
                 if not (1 <= lport <= 65535):
                     errors.append(f"services.{sid}: invalid port {lport} (expected 1..65535).")
@@ -427,6 +628,32 @@ class Profile:
                 errors.append(
                     f"sandbox.excluded_commands: '{cmd}' must not contain newlines or tabs."
                 )
+
+        if self.ssh.mode not in VALID_SSH_MODES:
+            errors.append(f"ssh.mode '{self.ssh.mode}' must be one of: {', '.join(VALID_SSH_MODES)}.")
+        if self.ssh.strict_host_key_checking not in VALID_SSH_HOST_CHECKING:
+            errors.append(
+                f"ssh.strict_host_key_checking '{self.ssh.strict_host_key_checking}' must be one of: {', '.join(VALID_SSH_HOST_CHECKING)}."
+            )
+        for sfield in ("key_path", "config_path", "config_d_dir", "known_hosts_path"):
+            sval = getattr(self.ssh, sfield)
+            if sval and ("'" in sval or "\n" in sval or "\t" in sval):
+                errors.append(f"ssh.{sfield}: must not contain quotes, newlines, or tabs.")
+        if self.ssh.enabled and not self.ssh.key_path.strip():
+            errors.append("ssh.key_path is required when ssh.enabled = true.")
+        for entry in self.ssh.allowed_hosts:
+            if not entry or any(ch.isspace() for ch in entry) or "'" in entry:
+                errors.append(f"ssh.allowed_hosts: '{entry}' must be non-empty without whitespace or quotes.")
+            elif ":" in entry:
+                if entry.startswith("["):
+                    if "]:" in entry:
+                        port_part = entry.rsplit("]:", 1)[1]
+                        if not port_part.isdigit() or not (1 <= int(port_part) <= 65535):
+                            errors.append(f"ssh.allowed_hosts: invalid port in '{entry}'.")
+                elif entry.count(":") == 1:
+                    _h, port_part = entry.split(":", 1)
+                    if not port_part.isdigit() or not (1 <= int(port_part) <= 65535):
+                        errors.append(f"ssh.allowed_hosts: invalid port in '{entry}'.")
 
         return errors
 
@@ -510,6 +737,10 @@ def profile_to_toml(profile: Profile) -> str:
             ("mode", repo.mode),
             ("workdir", repo.workdir),
         ]
+        if repo.mount_path:
+            pairs.append(("mount_path", repo.mount_path))
+        if repo.overlay_dir:
+            pairs.append(("overlay_dir", repo.overlay_dir))
         for attr in (
             "mask_extra_dir_names",
             "mask_extra_dirs",
@@ -524,6 +755,21 @@ def profile_to_toml(profile: Profile) -> str:
             if val:
                 pairs.append((attr, val))
         for k, v in pairs:
+            lines.append(f"{_toml_key(k)} = {_toml_val(v)}")
+
+    for mount in profile.mounts:
+        lines.append("")
+        lines.append("[[mounts]]")
+        mpairs: list[tuple[str, Any]] = [
+            ("source", mount.source),
+            ("target", mount.target),
+            ("mode", mount.mode),
+        ]
+        if mount.apply_masks is not None:
+            mpairs.append(("apply_masks", mount.apply_masks))
+        if mount.description:
+            mpairs.append(("description", mount.description))
+        for k, v in mpairs:
             lines.append(f"{_toml_key(k)} = {_toml_val(v)}")
 
     for aid in sorted(profile.agents):
@@ -548,6 +794,8 @@ def profile_to_toml(profile: Profile) -> str:
             ("extra_apt", list(profile.toolchain.extra_apt)),
             ("extra_pip", list(profile.toolchain.extra_pip)),
             ("extra_npm", list(profile.toolchain.extra_npm)),
+            ("pip_requirements", list(profile.toolchain.pip_requirements)),
+            ("pip_extra_args", list(profile.toolchain.pip_extra_args)),
             ("dockerfile_snippet", profile.toolchain.dockerfile_snippet),
         ],
     )
@@ -565,6 +813,12 @@ def profile_to_toml(profile: Profile) -> str:
             ("init_dir", cfg.init_dir),
             ("env", dict(sorted(cfg.env.items()))),
         ]
+        if cfg.ports:
+            pairs.append(("ports", list(cfg.ports)))
+        if cfg.mounts:
+            pairs.append(("mounts", list(cfg.mounts)))
+        if cfg.command:
+            pairs.append(("command", list(cfg.command)))
         _emit_table(lines, f"services.{_toml_key(sid)}", pairs)
 
     _emit_table(
@@ -639,6 +893,28 @@ def profile_to_toml(profile: Profile) -> str:
         ],
     )
 
+    if profile.env:
+        _emit_table(
+            lines,
+            "env",
+            [(k, profile.env[k]) for k in sorted(profile.env)],
+        )
+
+    _emit_table(
+        lines,
+        "ssh",
+        [
+            ("enabled", profile.ssh.enabled),
+            ("mode", profile.ssh.mode),
+            ("key_path", profile.ssh.key_path),
+            ("config_path", profile.ssh.config_path),
+            ("config_d_dir", profile.ssh.config_d_dir),
+            ("known_hosts_path", profile.ssh.known_hosts_path),
+            ("strict_host_key_checking", profile.ssh.strict_host_key_checking),
+            ("allowed_hosts", list(profile.ssh.allowed_hosts)),
+        ],
+    )
+
     return "\n".join(lines) + "\n"
 
 
@@ -652,6 +928,8 @@ def profile_from_toml(text: str) -> Profile:
             name=str(r.get("name", "")),
             mode=str(r.get("mode", "rw")),
             workdir=str(r.get("workdir", "")),
+            mount_path=str(r.get("mount_path", "")),
+            overlay_dir=str(r.get("overlay_dir", "")),
             mask_extra_dir_names=list(r.get("mask_extra_dir_names", [])),
             mask_extra_dirs=list(r.get("mask_extra_dirs", [])),
             mask_extra_file_names=list(r.get("mask_extra_file_names", [])),
@@ -662,6 +940,17 @@ def profile_from_toml(text: str) -> Profile:
             mask_exclude_readonly_paths=list(r.get("mask_exclude_readonly_paths", [])),
         )
         for r in raw.get("repos", [])
+    ]
+
+    mounts = [
+        MountConfig(
+            source=str(m.get("source", "")),
+            target=str(m.get("target", "")),
+            mode=str(m.get("mode", "ro")),
+            apply_masks=(bool(m["apply_masks"]) if "apply_masks" in m and m["apply_masks"] is not None else None),
+            description=str(m.get("description", "")),
+        )
+        for m in raw.get("mounts", [])
     ]
 
     raw_agents = raw.get("agents", {})
@@ -683,6 +972,8 @@ def profile_from_toml(text: str) -> Profile:
         extra_apt=list(raw_tc.get("extra_apt", [])),
         extra_pip=list(raw_tc.get("extra_pip", [])),
         extra_npm=list(raw_tc.get("extra_npm", [])),
+        pip_requirements=list(raw_tc.get("pip_requirements", [])),
+        pip_extra_args=list(raw_tc.get("pip_extra_args", [])),
         dockerfile_snippet=str(raw_tc.get("dockerfile_snippet", "")),
     )
 
@@ -699,6 +990,9 @@ def profile_from_toml(text: str) -> Profile:
             databases=list(scfg.get("databases", [])),
             init_dir=str(scfg.get("init_dir", "")),
             env={str(k): str(v) for k, v in scfg.get("env", {}).items()},
+            ports=[int(p) for p in scfg.get("ports", [])],
+            mounts=[str(m) for m in scfg.get("mounts", [])],
+            command=[str(c) for c in scfg.get("command", [])],
         )
 
     raw_masks = raw.get("masks", {})
@@ -763,6 +1057,21 @@ def profile_from_toml(text: str) -> Profile:
         allow_local_binding=bool(raw_sbx.get("allow_local_binding", False)),
     )
 
+    raw_env = raw.get("env", {})
+    env = {str(k): str(v) for k, v in raw_env.items()} if isinstance(raw_env, dict) else {}
+
+    raw_ssh = raw.get("ssh", {})
+    ssh = SshConfig(
+        enabled=bool(raw_ssh.get("enabled", False)),
+        mode=str(raw_ssh.get("mode", "agent")),
+        key_path=str(raw_ssh.get("key_path", "")),
+        config_path=str(raw_ssh.get("config_path", "")),
+        config_d_dir=str(raw_ssh.get("config_d_dir", "")),
+        known_hosts_path=str(raw_ssh.get("known_hosts_path", "")),
+        strict_host_key_checking=str(raw_ssh.get("strict_host_key_checking", "accept-new")),
+        allowed_hosts=list(raw_ssh.get("allowed_hosts", [])),
+    )
+
     return Profile(
         name=str(raw.get("name", "")),
         default_agent=str(raw.get("default_agent", "claude")),
@@ -777,4 +1086,7 @@ def profile_from_toml(text: str) -> Profile:
         features=features,
         network=network,
         sandbox=sandbox,
+        mounts=mounts,
+        env=env,
+        ssh=ssh,
     )

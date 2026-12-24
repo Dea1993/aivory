@@ -14,7 +14,7 @@ aivory config [name] --fresh
 - When you run `aivory init` from inside a Git repository, that repository is pre-added as the initial `rw` mount.
 - Every change is automatically saved as a JSON draft under `~/.config/aivory/drafts/`.
 - **Shortcuts**:
-  - `Ctrl+S` — Validate and save the profile (jumps to **8. Summary** if there are validation errors).
+  - `Ctrl+S` — Validate and save the profile (jumps to **10. Summary** if there are validation errors).
   - `Ctrl+Q` / `Esc` — Save draft and quit so you can resume later.
   - Bottom bar buttons: **← Back**, **Next →**, **Save profile**, **Reset to defaults**, **Quit (save draft)**.
 
@@ -36,14 +36,36 @@ aivory config [name] --fresh
   - **Optional name**: mount name under `/workspace/` (defaults to the directory basename).
   - **Mode**: `rw` or `ro`.
   - **Optional workdir**: relative subfolder inside the repo to start in (no leading `/` and no `..`). Leave empty to start at the repo root (or `/workspace` in multi-repo profiles when launched outside any mounted repo). See [`aivory.md`](aivory.md#workdir-resolution) for exact resolution rules.
+  - **Optional mount target** (`mount_path`): custom absolute container path (defaults to `/workspace/<name>`). Useful when your Git repo lives in a subfolder (e.g., `~/wubook/src` mounted at `/workspace/wubook/src`) and sibling files outside the repo are mounted alongside it via **Tab 2. Mounts & Env**.
+  - **Optional `overlay_dir`**: host directory containing read-only dummy/stub files (e.g., `~/.config/aivory/configs/<name>/overlay/`) that mirror paths inside the repository. Every regular file in `overlay_dir` is bind-mounted read-only over the matching file in the container while leaving the host repository untouched, automatically masking matching host `.pyc` files and suppressing private-key scanner warnings for the overlaid files.
 
-### 2. Agents
+### 2. Mounts & Env
+
+Use this tab to pass indispensable host files or directories that live **outside** your Git repositories (or to overlay sandbox/dev substitutes inside a path) while keeping decryption passwords and unrelated host files completely out of the container.
+
+- **Extra host mounts (`[[mounts]]`)**:
+  - **Host path (`source`)**: any file or directory on your machine (supports `~`).
+  - **Container target (`target`)**: absolute path inside the container (e.g., `/workspace/wubook/config`, `/etc/myapp/sandbox.ini`). Protected sandbox paths (`/opt/aivory`, `/etc/aivory`, `/home/agent/.aivory`, etc.) are rejected.
+  - **Mode**: `ro` (read-only, default) or `rw` (writable).
+  - **Masks (`apply_masks`)**:
+    - `auto` (default): applies secret masking when `source` is a directory, and does not mask when `source` is a single file (so you can intentionally mount a specific dev/mock config file).
+    - `on` / `off`: force masking on or off for directory mounts.
+  - **Description**: optional note shown to the agent in `AGENTS.md`.
+  - **Example (repo in `<project>/src`, secrets password outside container)**:
+    1. In Tab 1, mount `~/wubook/src` at `/workspace/wubook/src` (`rw`).
+    2. In Tab 2, mount `~/wubook/etc` at `/workspace/wubook/etc` (`ro`, Masks `auto` — masks any `.env`/`.key` inside `etc/`), and optionally overlay a dev config file `~/wubook/sandbox/secrets.dev.ini` at `/workspace/wubook/etc/secrets.ini` (`ro`, Masks `off`).
+    3. Keep the decryption password file (e.g., `~/wubook/.vault-pass`) **unmounted** so it never enters the container.
+- **Custom environment variables (`[env]`)**:
+  - Non-secret key/value pairs injected into the container (e.g., `APP_CONFIG=/workspace/wubook/etc/sandbox.ini`).
+  - Protected runtime keys (`HOME`, `PATH`, `HTTP_PROXY`, `SSH_AUTH_SOCK`, `AIVORY_*`, API keys) cannot be overridden. **Never** store real secrets or passwords in `[env]`.
+
+### 3. Agents
 
 - **AI agents to install**: choose one or more of **Claude Code** (`claude`), **Codex** (`codex`), and **Antigravity CLI** (`agy`). Only selected agents are installed into the container image so builds stay small.
 - **Default agent**: agent started when running bare `aivory` without specifying `claude`, `codex`, or `agy`.
 - **Models (optional)**: initial default model for each agent (leave empty to use the CLI's own default). If you later switch models interactively inside an agent (e.g., `/model`), `aivory` remembers that choice across restarts until you explicitly change the model here via `aivory config`.
 
-### 3. Toolchain
+### 4. Toolchain
 
 - **Toolchain presets**: select runtimes (`python`, `node`, `go`, `rust`, `php`, `java`), browser stack (`playwright`), or CLI tools (`pg-client`, `mariadb-client`, `redis-tools`, `build-essential`).
   - Required implicit dependencies are added automatically (e.g., `node` is included whenever `claude`, `codex`, or `playwright` is enabled).
@@ -52,17 +74,21 @@ aivory config [name] --fresh
   - `extra_apt` — Debian packages installed via `apt-get`.
   - `extra_pip` — Python packages installed into `/opt/venv`.
   - `extra_npm` — Global npm packages installed via `npm install -g` (when Node.js is present).
+  - `pip_requirements` — host paths to one or more `requirements.txt` files installed into `/opt/venv` during `aivory build` (changes trigger an automatic image rebuild).
+  - `pip_extra_args` — optional flags passed to `pip install` for `pip_requirements` (e.g., `--no-binary lxml,xmlsec`).
 
-### 4. Services
+### 5. Services
 
 ![Services](screenshots/wizard-services.svg)
 
-- **Isolated sidecar services**: optional throw-away containers (`postgres`, `mariadb`, `mysql`, `redis`, `valkey`, `rabbitmq`, `mongodb`, `mailpit`, `minio`) running on an internal Podman network and forwarded to `localhost` inside the agent container.
+- **Isolated sidecar services**: optional throw-away containers (`postgres`, `pgbouncer`, `mariadb`, `mysql`, `redis`, `valkey`, `rabbitmq`, `mongodb`, `mailpit`, `minio`) running on an internal Podman network and forwarded to `localhost` inside the agent container.
   - Default port conflicts (for example enabling both `mariadb` and `mysql` on port `3306`) are flagged immediately and can be resolved in TOML with `local_port`.
 - **Auto-select recommended DB clients**: enables the matching client toolchain (`pg-client`, `mariadb-client`, `redis-tools`) for the selected sidecars.
 - **Optional SQL init (`init_dir`)**: supported for `postgres`, `mariadb`, and `mysql`. Point to a single `.sql` file or a directory of `.sql`/`.sql.gz` files (use anonymized schema/seed data only) loaded when the database volume is first created.
+- **Sidecar config mounts**: mount host config files directly into any sidecar container (e.g., `rabbitmq` → `/etc/rabbitmq/rabbitmq.conf` or `/etc/rabbitmq/definitions.json`; `pgbouncer` → `/etc/pgbouncer/pgbouncer.ini` or `/etc/pgbouncer/userlist.txt`).
+- **Custom sidecar services**: add any extra container image (e.g., `memcached`) with its exposed port(s) on the internal `net_svc` network; `aivory` forwards those ports to `localhost` inside the agent container.
 
-### 5. Features & Resources
+### 6. Features & Resources
 
 - **Git mode inside container** (`features.git_mode`):
   - **`session` (default)**: real `.git` stays masked empty; each `rw` repo gets an isolated single-commit baseline `session-git` with no remotes.
@@ -82,7 +108,7 @@ aivory config [name] --fresh
   - **PIDs** (default `512`): maximum concurrent processes/threads (protects against fork bombs).
   - **TMP** (default `1g`): size cap for the in-memory `/tmp` `tmpfs`.
 
-### 6. Network & Sandbox
+### 7. Network & Sandbox
 
 ![Network & Sandbox](screenshots/wizard-security.svg)
 
@@ -125,22 +151,43 @@ These options **only apply when direct internet access is enabled** at the profi
 - **Allow binding to local ports inside bubblewrap**: sets `allowLocalBinding: true` (Claude Code).
 - **Allowed domains inside bubblewrap**: optional space- or comma-separated domain allowlist (e.g., `github.com *.npmjs.org`). When empty and network access is enabled, `*` is allowed.
 
-### 7. Secret Masks
+### 8. SSH Access
 
-- **`.git` handling is controlled by Git mode in Tab 5** (`session`/`log-only`/`none` mask `.git` empty, `host-ro` mounts `.git` read-only, `host-rw` keeps `.git/hooks` read-only).
+Assign a **dedicated SSH keypair** to the agent so it can connect to servers with its own identity and server-side permissions (`~/.ssh/authorized_keys`), without ever exposing your personal `~/.ssh/id_*` keys.
+
+1. Generate a dedicated keypair directly in the wizard by clicking **Generate ed25519 key** (toggling SSH on also pre-fills `~/.config/aivory/ssh/<profile>_ed25519`), or from the CLI:
+   ```bash
+   aivory ssh-keygen [profile]
+   ```
+   This creates `~/.config/aivory/ssh/<profile>_ed25519` (`0600`) and prints the `.pub` line to add to your target servers.
+2. **Enable dedicated SSH identity**: installs `openssh-client` in the image and configures `~/.ssh/config` inside the container.
+3. **Key handling mode**:
+   - **`agent` (recommended, default)**: `aivory` starts an isolated `ssh-agent` on the host, loads only the dedicated key, and mounts only the Unix socket (`SSH_AUTH_SOCK`) into the container. The private key file never enters the container and passphrases are supported.
+   - **`mount`**: bind-mounts the dedicated private key read-only at `/etc/aivory/ssh/id_agent` (for tools that require a key file on disk).
+4. **Optional SSH client config & `known_hosts`**:
+   - **`ssh_config` (`config_path`)** and **`config.d` directory (`config_d_dir`)**: pass `~/.ssh/config` and/or `~/.ssh/config.d/` so host aliases (`Host`, `HostName`, `User`, `Port`, `ProxyJump`) work inside the container. Both are sanitized before mounting: `IdentityFile`, `IdentityAgent`, `ForwardAgent`, `LocalCommand`, and `PermitLocalCommand` are stripped, `Include ...config.d/...` is rewritten to the staged directory, and `IdentitiesOnly yes` + `ForwardAgent no` are enforced at the top.
+   - **`known_hosts` (`known_hosts_path`)**: optional read-only host keys file (`GlobalKnownHostsFile`).
+   - **`StrictHostKeyChecking`**: `accept-new` (default) or `yes`.
+5. **Allowed SSH hosts for restricted/Squid mode (`allowed_hosts`)**:
+   - When **direct internet access is OFF** (or when launching with `aivory --squid`), outbound SSH is blocked by default.
+   - List allowed targets or SSH config aliases (space- or comma-separated, e.g., `staging deploy-box:2222`) to enable a host-side allowlisted TCP tunnel (`ProxyCommand`) that permits SSH **only** to those `(host, port)` pairs.
+
+### 9. Secret Masks
+
+- **`.git` handling is controlled by Git mode in Tab 6** (`session`/`log-only`/`none` mask `.git` empty, `host-ro` mounts `.git` read-only, `host-rw` keeps `.git/hooks` read-only).
 - **Default presets** (toggle individually or via **Select all presets** / **Deselect all**):
   - **Secret directories** (case-insensitive anywhere in mounted repos): `secrets`, `secret`, `.secrets`, `.secret`, `.aws`, `.ssh`, `.gnupg`, `.kube`, `.docker`, `.codex`.
   - **Secret file patterns**: `.env*`, `*.env`, `.envrc`, keys/certificates (`*.pem`, `*.key`, `*.p12`, `*.pfx`, `id_rsa*`, etc.), credential files (`.netrc`, `.npmrc`, `credentials*.json`, `*service-account*.json`, etc.), and DB dumps (`*.sql.gz`, `*.dump`, etc.).
   - **Read-only protected paths** (for `rw` repos): agent/editor configs such as `.claude`, `.agents`, `.gemini`, `.cursor`, `.vscode`, `.idea`, `.githooks`, `.husky`, `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `.mcp.json`.
 - **Custom extra masks**: extra directory names, repo-relative directory paths (glob supported), file name patterns, and exact repo-relative file paths.
 
-### 8. Summary
+### 10. Summary
 
 ![Summary](screenshots/wizard-summary.svg)
 
 - Displays the effective configuration: profile name, agents, resolved toolchains, sidecars/forwards, network mode, bubblewrap summary, active mask counts, repositories, and the CLI commands unlocked by your choices.
 - Lists any validation errors (e.g., missing repositories, duplicate repo names, port conflicts, relative paths in `allowWrite`/`denyRead`) and enables **Save profile (Ctrl+S)** once valid.
-- After saving, build and verify the sandbox:
+- After saving, `aivory` prints a **Config & files checklist** showing `~/.config/aivory/configs/<name>/`, any missing mount/SSH paths, and suggested config targets for enabled sidecars, then build and verify the sandbox:
   ```bash
   aivory -p <name> build
   aivory -p <name> doctor

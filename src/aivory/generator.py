@@ -24,7 +24,16 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .catalog import AGENTS, SERVICES, TOOLCHAINS
-from .schema import Profile, ServiceConfig
+from .masks import collect_repo_overlays
+from .schema import Profile, ServiceConfig, parse_service_mount
+from .ssh import (
+    extract_public_key_text,
+    parse_ssh_config_hosts,
+    render_ssh_client_config,
+    resolve_ssh_allowed_targets,
+    sanitize_ssh_config_text,
+    validate_ssh_key_file,
+)
 
 ASSETS_DIR = Path(__file__).resolve().parent / "assets"
 
@@ -107,7 +116,34 @@ def _extra_mask_lists(profile: Profile) -> tuple[list[str], list[str]]:
 
 # --- Dockerfile ---------------------------------------------------------------
 
-def render_dockerfile(profile: Profile) -> str:
+def _stage_pip_requirements(profile: Profile, state_dir: Path) -> list[tuple[str, str]]:
+    """Copy configured requirements.txt files into state_dir/build-reqs/ and return (rel_path, sha)."""
+    req_dir = state_dir / "build-reqs"
+    if req_dir.is_dir():
+        for old in req_dir.iterdir():
+            if old.is_file() or old.is_symlink():
+                old.unlink()
+    if not profile.toolchain.pip_requirements:
+        return []
+    req_dir.mkdir(parents=True, exist_ok=True)
+    staged: list[tuple[str, str]] = []
+    for idx, raw_path in enumerate(profile.toolchain.pip_requirements):
+        src = Path(raw_path).expanduser().resolve()
+        if not src.is_file():
+            raise RuntimeError(f"Python requirements file not found: {src}")
+        data = src.read_bytes()
+        sha = hashlib.sha256(data).hexdigest()[:16]
+        fname = f"req-{idx}-{src.name}"
+        _atomic_write(req_dir / fname, data.decode("utf-8", errors="replace"), 0o644)
+        staged.append((f"build-reqs/{fname}", sha))
+    return staged
+
+
+def render_dockerfile(
+    profile: Profile,
+    *,
+    staged_requirements: list[tuple[str, str]] | None = None,
+) -> str:
     profile.check()
     toolchains = profile.effective_toolchains()
     enabled_agents = profile.enabled_agents()
@@ -208,6 +244,8 @@ def render_dockerfile(profile: Profile) -> str:
     ]
     for tc_id in toolchains:
         apt_pkgs.extend(TOOLCHAINS[tc_id].apt_packages)
+    if profile.ssh.enabled:
+        apt_pkgs.append("openssh-client")
     apt_pkgs.extend(profile.toolchain.extra_apt)
     apt_pkgs = _dedupe(apt_pkgs)
 
@@ -220,20 +258,44 @@ def render_dockerfile(profile: Profile) -> str:
         " && rm -rf /var/lib/apt/lists/*",
     ])
 
-    # Python virtualenv (when python toolchain or extra_pip requested).
+    # Python virtualenv (when python toolchain, extra_pip, or pip_requirements requested).
+    if staged_requirements is not None:
+        req_entries = list(staged_requirements)
+    else:
+        req_entries = [
+            (f"build-reqs/req-{idx}-{Path(p).name}", "")
+            for idx, p in enumerate(profile.toolchain.pip_requirements)
+        ]
+
     pip_pkgs: list[str] = []
     if has_python:
         pip_pkgs.extend(["pytest", "ruff"])
     pip_pkgs.extend(profile.toolchain.extra_pip)
     pip_pkgs = _dedupe(pip_pkgs)
-    if pip_pkgs:
-        quoted_pip = " ".join(shlex.quote(p) for p in pip_pkgs)
+    if pip_pkgs or req_entries:
         lines.extend([
             "",
             "RUN python -m venv /opt/venv",
             "ENV PATH=/opt/venv/bin:$PATH PIP_DISABLE_PIP_VERSION_CHECK=1",
-            f"RUN pip install --no-cache-dir {quoted_pip}",
         ])
+        if req_entries:
+            hashes = [sha for _, sha in req_entries if sha]
+            if hashes:
+                lines.append(f"# requirements-sha256: {','.join(hashes)}")
+            lines.append("RUN mkdir -p /tmp/aivory-reqs")
+            req_flags: list[str] = []
+            for rel_ctx, _sha in req_entries:
+                bname = Path(rel_ctx).name
+                lines.append(f"COPY {rel_ctx} /tmp/aivory-reqs/{bname}")
+                req_flags.append(f"-r {shlex.quote(f'/tmp/aivory-reqs/{bname}')}")
+            extra_args = " ".join(shlex.quote(a) for a in profile.toolchain.pip_extra_args)
+            extra_part = f"{extra_args} " if extra_args else ""
+            lines.append(
+                f"RUN pip install --no-cache-dir {extra_part}{' '.join(req_flags)} && rm -rf /tmp/aivory-reqs"
+            )
+        if pip_pkgs:
+            quoted_pip = " ".join(shlex.quote(p) for p in pip_pkgs)
+            lines.append(f"RUN pip install --no-cache-dir {quoted_pip}")
 
     if has_rust:
         lines.extend([
@@ -297,14 +359,15 @@ def render_dockerfile(profile: Profile) -> str:
     lines.extend([
         "",
         "RUN groupadd -g 1000 agent && useradd -m -u 1000 -g 1000 -s /bin/bash agent \\",
-        " && mkdir -p /workspace /etc/claude-code /etc/codex /etc/antigravity /etc/aivory \\",
-        "             /var/lib/aivory-memory /var/log/aivory \\",
+        " && mkdir -p /workspace /etc/claude-code /etc/codex /etc/antigravity /etc/aivory /etc/aivory/ssh \\",
+        "             /var/lib/aivory-memory /var/lib/aivory-ssh /var/log/aivory \\",
         " && install -d -o 1000 -g 1000 \\",
         "             /home/agent/.claude \\",
         "             /home/agent/.codex /home/agent/.codex/memories /home/agent/.codex/memories_v2 \\",
         "             /home/agent/.gemini /home/agent/.gemini/config \\",
         "             /home/agent/.gemini/config/rules /home/agent/.gemini/config/skills \\",
-        "             /home/agent/.gemini/antigravity-cli /home/agent/.gemini/antigravity-cli/brain",
+        "             /home/agent/.gemini/antigravity-cli /home/agent/.gemini/antigravity-cli/brain \\",
+        " && install -d -m 0700 -o 1000 -g 1000 /home/agent/.ssh",
         "",
         "USER agent",
         "WORKDIR /workspace",
@@ -359,7 +422,9 @@ def render_postgres_init_script(cfg: ServiceConfig) -> str:
 # --- compose.yml --------------------------------------------------------------
 
 def _service_env(sid: str, cfg: ServiceConfig) -> dict[str, str]:
-    spec = SERVICES[sid]
+    spec = SERVICES.get(sid)
+    if spec is None:
+        return dict(cfg.env)
     user = cfg.user or spec.default_user
     password = cfg.password or spec.default_password
     db = cfg.databases[0] if cfg.databases else spec.default_database
@@ -368,6 +433,14 @@ def _service_env(sid: str, cfg: ServiceConfig) -> dict[str, str]:
         env["POSTGRES_USER"] = user
         env["POSTGRES_PASSWORD"] = password
         env["POSTGRES_DB"] = db or "postgres"
+    elif sid == "pgbouncer":
+        env["DB_HOST"] = "postgres"
+        env["DB_PORT"] = "5432"
+        env["DB_USER"] = user
+        env["DB_PASSWORD"] = password
+        env["DB_NAME"] = db or "app"
+        env["LISTEN_PORT"] = "6432"
+        env["AUTH_TYPE"] = "scram-sha-256"
     elif sid == "mariadb":
         env["MARIADB_ROOT_PASSWORD"] = password
         env["MARIADB_USER"] = user
@@ -428,8 +501,8 @@ def render_compose(
 
     if len(profile.repos) == 1:
         r0 = profile.repos[0]
-        r0_name = r0.resolved_name()
-        default_workdir = f"/workspace/{r0_name}/{r0.workdir.strip('/')}" if r0.workdir else f"/workspace/{r0_name}"
+        r0_root = r0.resolved_mount_path()
+        default_workdir = f"{r0_root}/{r0.workdir.strip('/')}" if r0.workdir else r0_root
     else:
         default_workdir = "/workspace"
 
@@ -538,19 +611,29 @@ def render_compose(
             f"      BROWSER_SLOWMO: {_yq(str(profile.features.browser_slowmo))}",
             f"      AIVORY_SERVICE_LOGS: {_yq('1' if profile.features.service_logs else '0')}",
             f"      AIVORY_PERSISTENT_MEMORY: {_yq('1' if profile.features.persistent_memory else '0')}",
+            f"      AIVORY_SSH_ENABLED: {_yq('1' if profile.ssh.enabled else '0')}",
+            f"      AIVORY_SSH_MODE: {_yq(profile.ssh.mode)}",
             '      PYTHONDONTWRITEBYTECODE: "1"',
             '      PYTHONUNBUFFERED: "1"',
             '      DISABLE_AUTOUPDATER: "1"',
             '      DISABLE_TELEMETRY: "1"',
             '      DISABLE_ERROR_REPORTING: "1"',
-            "    volumes:",
         ])
+        for ek in sorted(profile.env):
+            lines.append(f"      {ek}: {_yq(profile.env[ek])}")
+        lines.append("    volumes:")
 
         for repo in profile.repos:
             host_path = str(Path(repo.path).expanduser().resolve())
-            target = f"/workspace/{repo.resolved_name()}"
+            target = repo.resolved_mount_path()
             suffix = ":ro" if repo.mode == "ro" else ""
             lines.append(f"      - {_yq(f'{host_path}:{target}{suffix}')}")
+
+        for mount in profile.mounts:
+            host_src = str(Path(mount.source).expanduser().resolve())
+            target = mount.resolved_target()
+            suffix = ":ro" if mount.mode == "ro" else ""
+            lines.append(f"      - {_yq(f'{host_src}:{target}{suffix}')}")
 
         lines.extend([
             f"      - {_yq(f'{assets_str}:/opt/aivory:ro')}",
@@ -574,6 +657,11 @@ def render_compose(
             lines.append(f"      - {_yq(f'{state_str}/browser/{agent_id}:/var/lib/aivory-browser')}")
         if profile.features.clipboard_images:
             lines.append(f"      - {_yq(f'{state_str}/clipboard:/var/lib/aivory-clipboard:ro')}")
+        if profile.ssh.enabled:
+            lines.append(f"      - {_yq(f'{state_str}/ssh:/var/lib/aivory-ssh:ro')}")
+            if profile.ssh.mode == "mount" and profile.ssh.key_path.strip():
+                host_key = str(Path(profile.ssh.key_path).expanduser().resolve())
+                lines.append(f"      - {_yq(f'{host_key}:/etc/aivory/ssh/id_agent:ro')}")
         lines.append(f"      - home_{agent_id}:/home/agent")
         if profile.features.persistent_memory:
             if agent_id == "claude":
@@ -630,9 +718,10 @@ def render_compose(
     # --- Service sidecars ---
     named_svc_volumes: list[str] = []
     for sid in enabled_services:
-        spec = SERVICES[sid]
+        spec = SERVICES.get(sid)
         scfg = profile.services[sid]
-        simage = scfg.image or spec.default_image
+        simage = scfg.image or (spec.default_image if spec else "")
+        scommand = list(scfg.command) if scfg.command else (list(spec.command) if spec else [])
         lines.extend([
             f"  {sid}:",
             f"    image: {_yq(simage)}",
@@ -641,9 +730,9 @@ def render_compose(
             "      - label=disable",
             "      - no-new-privileges:true",
         ])
-        if spec.command:
-            lines.append(f"    command: {_yaml_inline_list(list(spec.command))}")
-        if spec.read_only:
+        if scommand:
+            lines.append(f"    command: {_yaml_inline_list(scommand)}")
+        if spec and spec.read_only:
             lines.append("    read_only: true")
             lines.append("    tmpfs:")
             lines.append("      - /data")
@@ -655,11 +744,11 @@ def render_compose(
                 lines.append(f"      {k}: {_yq(env[k])}")
 
         svc_vols: list[str] = []
-        if spec.volume_target:
+        if spec and spec.volume_target:
             vol_name = f"svc_{sid}"
             named_svc_volumes.append(vol_name)
             svc_vols.append(f"{vol_name}:{spec.volume_target}")
-        if spec.supports_init_dir:
+        if spec and spec.supports_init_dir:
             if sid == "postgres" and _postgres_needs_init_script(scfg):
                 init_sh = state_dir / "generated" / "services" / "postgres-init.sh"
                 svc_vols.append(f"{init_sh}:/docker-entrypoint-initdb.d/00-aivory-dbs.sh:ro")
@@ -675,6 +764,11 @@ def render_compose(
                     else "/docker-entrypoint-initdb.d"
                 )
                 svc_vols.append(f"{init_path}:{target}:ro")
+        for mspec in scfg.mounts:
+            host_raw, c_target, m_mode = parse_service_mount(mspec)
+            host_p = str(Path(host_raw).expanduser().resolve())
+            suffix = ":ro" if m_mode == "ro" else ""
+            svc_vols.append(f"{host_p}:{c_target}{suffix}")
         if svc_vols:
             lines.append("    volumes:")
             for v in svc_vols:
@@ -739,19 +833,41 @@ def _excluded_commands(profile: Profile) -> list[str]:
             cmds.extend(["redis-cli *", "valkey-cli *"])
         if "mongodb" in svcs:
             cmds.extend(["mongosh *"])
+        if profile.ssh.enabled:
+            cmds.extend(["ssh *", "scp *", "sftp *", "rsync *"])
     cmds.extend(profile.sandbox.excluded_commands)
     return _dedupe(cmds)
 
 
 def render_claude_settings(profile: Profile) -> str:
-    rw_roots = [f"/workspace/{r.resolved_name()}" for r in profile.repos if r.mode == "rw"]
-    all_roots = [f"/workspace/{r.resolved_name()}" for r in profile.repos]
+    rw_roots = [r.resolved_mount_path() for r in profile.repos if r.mode == "rw"]
+    all_roots = [r.resolved_mount_path() for r in profile.repos]
+    mount_all = [m.resolved_target() for m in profile.mounts]
+    mount_rw = [m.resolved_target() for m in profile.mounts if m.mode == "rw"]
+    mount_dirs = [
+        m.resolved_target()
+        for m in profile.mounts
+        if not Path(m.source).expanduser().is_file()
+    ]
 
-    additional_dirs = list(all_roots)
-    allow_rules = [f"Read(//{p.lstrip('/')}/**)" for p in all_roots]
+    additional_dirs = _dedupe([*all_roots, *mount_dirs])
+    allow_rules: list[str] = []
+    for p in _dedupe([*all_roots, *mount_all]):
+        norm = p.lstrip("/")
+        allow_rules.append(f"Read(//{norm}/**)")
+        allow_rules.append(f"Read(//{norm})")
     allow_rules.append("Read(//tmp/**)")
     allow_rules.append("Read(//opt/aivory/**)")
-    allow_rules.extend(f"Edit(//{p.lstrip('/')}/**)" for p in rw_roots)
+    for p in _dedupe([*rw_roots, *mount_rw]):
+        norm = p.lstrip("/")
+        allow_rules.append(f"Edit(//{norm}/**)")
+        allow_rules.append(f"Edit(//{norm})")
+    if profile.ssh.enabled:
+        allow_rules.extend([
+            "Read(//home/agent/.ssh/config)",
+            "Read(//home/agent/.ssh/known_hosts)",
+            "Read(//etc/aivory/generated/ssh/**)",
+        ])
     if "python" in profile.effective_toolchains():
         allow_rules.append("Read(//opt/venv/**)")
 
@@ -771,7 +887,7 @@ def render_claude_settings(profile: Profile) -> str:
         ])
     if profile.features.browser_live:
         allow_rules.append("mcp__playwright__*")
-    allow_write = _dedupe([*allow_write, *profile.sandbox.allow_write])
+    allow_write = _dedupe([*allow_write, *mount_rw, *profile.sandbox.allow_write])
 
     deny_rules: list[str] = []
     if not profile.network.internet_access:
@@ -802,7 +918,15 @@ def render_claude_settings(profile: Profile) -> str:
         "Read(//**/secret/**)",
         "Read(//**/.secrets/**)",
         "Read(//**/.aws/**)",
-        "Read(//**/.ssh/**)",
+        *(
+            [
+                "Read(//workspace/**/.ssh/**)",
+                "Read(//home/agent/.ssh/id_*)",
+            ]
+            if profile.ssh.enabled
+            else ["Read(//**/.ssh/**)"]
+        ),
+        "Read(//etc/aivory/ssh/**)",
         "Read(//home/agent/.aivory/**)",
         "Read(//home/agent/.claude/.credentials.json)",
         "Edit(//**/.claude/**)",
@@ -817,6 +941,7 @@ def render_claude_settings(profile: Profile) -> str:
 
     deny_read = _dedupe([
         "/home/agent/.aivory",
+        "/etc/aivory/ssh",
         "/home/agent/.claude/.credentials.json",
         "/home/agent/.codex/auth.json",
         "/home/agent/.gemini/antigravity-cli/jetski_state.pbtxt",
@@ -916,6 +1041,13 @@ def render_claude_mcp(profile: Profile) -> str:
 
 def render_claude_guard(profile: Profile) -> str:
     extra_dirs, extra_files = _extra_mask_lists(profile)
+    ssh_enabled = profile.ssh.enabled
+    ssh_patterns = (
+        '    r"/workspace/[^\\s\'\\"]*/\\.ssh" + E,\n'
+        '    r"\\.ssh/id_",\n'
+        if ssh_enabled
+        else '    B + r"\\.ssh" + E,\n'
+    )
     return f'''#!/usr/bin/env python3
 """GENERATED by aivory - PreToolUse hook for Claude Code."""
 from fnmatch import fnmatchcase
@@ -928,7 +1060,9 @@ E = r"(?:$|[/\\s'\\"):<>|;&,])"
 
 COMMON_PATTERNS = [
     B + r"\\.secrets?" + E,
-    B + r"\\.(?:aws|ssh|gnupg|kube|docker)" + E,
+    B + r"\\.(?:aws|gnupg|kube|docker)" + E,
+{ssh_patterns}    r"/etc/aivory/ssh" + E,
+    B + r"id_agent\\b",
     B + r"\\.env(?:\\.[\\w.-]+)?" + E,
     B + r"\\.envrc" + E,
     r"[\\w*-]\\.(?:pem|pfx|p12|p8|jks|keystore|ppk|crt|cer|der|kdbx|gpg|mobileprovision)" + E,
@@ -1076,11 +1210,16 @@ def render_codex_config(profile: Profile) -> str:
         "glob_scan_max_depth = 8",
     ])
     for repo in profile.repos:
-        rpath = f"/workspace/{repo.resolved_name()}"
+        rpath = repo.resolved_mount_path()
         perm = "write" if repo.mode == "rw" else "read"
         lines.append(f"{json.dumps(rpath)} = {json.dumps(perm)}")
 
-    mandatory_denies = {"/home/agent/.codex/auth.json", "/home/agent/.aivory"}
+    for mount in profile.mounts:
+        mpath = mount.resolved_target()
+        perm = "write" if mount.mode == "rw" else "read"
+        lines.append(f"{json.dumps(mpath)} = {json.dumps(perm)}")
+
+    mandatory_denies = {"/home/agent/.codex/auth.json", "/home/agent/.aivory", "/etc/aivory/ssh"}
     for extra_w in _dedupe(profile.sandbox.allow_write):
         if extra_w not in mandatory_denies:
             lines.append(f"{json.dumps(extra_w)} = \"write\"")
@@ -1098,6 +1237,7 @@ def render_codex_config(profile: Profile) -> str:
 
     # Mandatory credential denies emitted last so custom rules cannot override them.
     lines.extend([
+        '"/etc/aivory/ssh" = "deny"',
         '"/home/agent/.codex/auth.json" = "deny"',
         '"/home/agent/.aivory" = "deny"',
     ])
@@ -1150,7 +1290,7 @@ def render_codex_config(profile: Profile) -> str:
         ])
 
     for repo in profile.repos:
-        rpath = f"/workspace/{repo.resolved_name()}"
+        rpath = repo.resolved_mount_path()
         lines.extend([
             "",
             f"[projects.{json.dumps(rpath)}]",
@@ -1167,14 +1307,26 @@ def render_codex_config(profile: Profile) -> str:
 
 
 def render_agy_settings(profile: Profile) -> str:
-    all_roots = [f"/workspace/{r.resolved_name()}" for r in profile.repos]
-    rw_roots = [f"/workspace/{r.resolved_name()}" for r in profile.repos if r.mode == "rw"]
+    all_roots = _dedupe([
+        *(r.resolved_mount_path() for r in profile.repos),
+        *(m.resolved_target() for m in profile.mounts),
+    ])
+    rw_roots = _dedupe([
+        *(r.resolved_mount_path() for r in profile.repos if r.mode == "rw"),
+        *(m.resolved_target() for m in profile.mounts if m.mode == "rw"),
+    ])
 
     allow: list[str] = []
     for p in all_roots:
         allow.append(f"read_file({p})")
     for p in rw_roots:
         allow.append(f"write_file({p})")
+    if profile.ssh.enabled:
+        allow.extend([
+            "read_file(/home/agent/.ssh/config)",
+            "read_file(/home/agent/.ssh/known_hosts)",
+            "read_file(/etc/aivory/generated/ssh)",
+        ])
     if profile.features.persistent_memory:
         for mp in (
             "/home/agent/.gemini/antigravity-cli/brain",
@@ -1192,6 +1344,7 @@ def render_agy_settings(profile: Profile) -> str:
     deny = [
         "mcp(playwright/browser_run_code_unsafe)",
         "read_file(/home/agent/.aivory)",
+        "read_file(/etc/aivory/ssh)",
         "read_file(/home/agent/.gemini/antigravity-cli/jetski_state.pbtxt)",
         "read_file(/home/agent/.claude)",
         "read_file(/home/agent/.codex)",
@@ -1262,8 +1415,14 @@ def render_agy_hooks() -> str:
 
 
 def render_agy_guard(profile: Profile) -> str:
-    rw_roots = tuple(f"/workspace/{r.resolved_name()}" for r in profile.repos if r.mode == "rw")
-    all_roots = tuple(f"/workspace/{r.resolved_name()}" for r in profile.repos)
+    rw_roots = tuple(_dedupe([
+        *(r.resolved_mount_path() for r in profile.repos if r.mode == "rw"),
+        *(m.resolved_target() for m in profile.mounts if m.mode == "rw"),
+    ]))
+    all_roots = tuple(_dedupe([
+        *(r.resolved_mount_path() for r in profile.repos),
+        *(m.resolved_target() for m in profile.mounts),
+    ]))
     mem_paths = (
         (
             "/home/agent/.gemini/antigravity-cli/brain",
@@ -1285,6 +1444,23 @@ def render_agy_guard(profile: Profile) -> str:
         readonly_cfg_parts.append(r"\.git")
     readonly_cfg_pattern = "|".join(readonly_cfg_parts)
 
+    ssh_enabled = profile.ssh.enabled
+    ssh_patterns = (
+        '    r"/workspace/[^\\s\'\\"]*/\\.ssh" + E,\n'
+        '    r"\\.ssh/id_",\n'
+        if ssh_enabled
+        else '    B + r"\\.ssh" + E,\n'
+    )
+    ssh_read_paths = (
+        (
+            "/home/agent/.ssh/config",
+            "/home/agent/.ssh/known_hosts",
+            "/etc/aivory/generated/ssh",
+        )
+        if ssh_enabled
+        else ()
+    )
+
     return f'''#!/usr/bin/env python3
 """GENERATED by aivory - PreToolUse hook for Antigravity CLI (`agy`)."""
 from fnmatch import fnmatchcase
@@ -1298,7 +1474,9 @@ E = r"(?:$|[/\\s'\\"):<>|;&,])"
 
 COMMON_PATTERNS = [
     B + r"\\.secrets?" + E,
-    B + r"\\.(?:aws|ssh|gnupg|kube|docker)" + E,
+    B + r"\\.(?:aws|gnupg|kube|docker)" + E,
+{ssh_patterns}    r"/etc/aivory/ssh" + E,
+    B + r"id_agent\\b",
     B + r"\\.env(?:\\.[\\w.-]+)?" + E,
     B + r"\\.envrc" + E,
     r"[\\w*-]\\.(?:pem|pfx|p12|p8|jks|keystore|ppk|crt|cer|der|kdbx|gpg|mobileprovision)" + E,
@@ -1342,6 +1520,7 @@ READABLE_REPO_PATHS = {all_roots!r}
 WRITABLE_MEMORY_PATHS = {mem_paths!r}
 EXTRA_WRITE_PATHS = {extra_write_paths!r}
 EXTRA_DENY_READ_PATHS = {extra_deny_read_paths!r}
+SSH_READ_PATHS = {ssh_read_paths!r}
 EXTRA_DIR_NAMES = {extra_dirs!r}
 EXTRA_FILE_NAMES = {extra_files!r}
 BROWSER_ENABLED = {profile.features.browser_live!r}
@@ -1449,10 +1628,11 @@ def main() -> int:
             "/home/agent/.gemini/antigravity-cli",
             "/home/agent/.gemini/config/rules",
             "/home/agent/.gemini/config/skills",
+            *SSH_READ_PATHS,
             *EXTRA_WRITE_PATHS,
         )
         for text in texts:
-            if under(text, EXTRA_DENY_READ_PATHS):
+            if under(text, ("/etc/aivory/ssh", *EXTRA_DENY_READ_PATHS)):
                 return reply("deny", f"aivory: '{{text}}' is denied by profile sandbox rules.")
             if not under(text, allowed_read):
                 return reply("ask")
@@ -1487,7 +1667,7 @@ def render_agents_md(profile: Profile) -> str:
     ]
     for repo in profile.repos:
         rname = repo.resolved_name()
-        rpath = f"/workspace/{rname}"
+        rpath = repo.resolved_mount_path()
         wdir = f"`{rpath}/{repo.workdir.strip('/')}`" if repo.workdir else f"`{rpath}`"
         lines.append(f"| `{rname}` | `{rpath}` | `{repo.mode}` | {wdir} |")
 
@@ -1496,6 +1676,11 @@ def render_agents_md(profile: Profile) -> str:
         "- Only repositories marked `rw` are writable. Repositories marked `ro` are read-only reference mounts.",
         "- Changes to `rw` repositories are immediate on the host filesystem.",
         "- The root filesystem is read-only; use `/tmp` for scratch files.",
+        *(
+            ["- Repositories with an `overlay_dir` have read-only dummy/stub files mounted over specific paths; do not attempt to edit those overlaid files."]
+            if any(r.overlay_dir.strip() for r in profile.repos)
+            else []
+        ),
         "",
         "## Secret masking and safety",
         "",
@@ -1581,6 +1766,8 @@ def render_agents_md(profile: Profile) -> str:
         lines.append("- Extra system packages: " + ", ".join(f"`{p}`" for p in profile.toolchain.extra_apt))
     if profile.toolchain.extra_pip:
         lines.append("- Extra Python packages: " + ", ".join(f"`{p}`" for p in profile.toolchain.extra_pip))
+    if profile.toolchain.pip_requirements:
+        lines.append("- Python requirements files: " + ", ".join(f"`{p}`" for p in profile.toolchain.pip_requirements))
     if profile.toolchain.extra_npm:
         lines.append("- Extra npm packages: " + ", ".join(f"`{p}`" for p in profile.toolchain.extra_npm))
 
@@ -1596,12 +1783,12 @@ def render_agents_md(profile: Profile) -> str:
             "|---|---|---|---|---|",
         ])
         for sid in enabled_services:
-            spec = SERVICES[sid]
+            spec = SERVICES.get(sid)
             scfg = profile.services[sid]
             fwd = ", ".join(f"`localhost:{lp}`" for lp, _cp in profile.service_port_mappings(sid))
-            user = scfg.user or spec.default_user or "-"
-            pwd = scfg.password or spec.default_password or "-"
-            db = (scfg.databases[0] if scfg.databases else spec.default_database) or "-"
+            user = scfg.user or (spec.default_user if spec else "") or "-"
+            pwd = scfg.password or (spec.default_password if spec else "") or "-"
+            db = (scfg.databases[0] if scfg.databases else (spec.default_database if spec else "")) or "-"
             lines.append(f"| `{sid}` | {fwd} | `{user}` | `{pwd}` | `{db}` |")
 
     if profile.features.browser_live:
@@ -1612,6 +1799,47 @@ def render_agents_md(profile: Profile) -> str:
             "- The `playwright` MCP server is available for testing web UIs served on `localhost` / `127.0.0.1`.",
             "- External URLs are blocked. `browser_run_code_unsafe` is disabled.",
         ])
+
+    if profile.mounts:
+        lines.extend([
+            "",
+            "## Extra host mounts",
+            "",
+            "| Target | Mode | Description |",
+            "|---|---|---|",
+        ])
+        for m in profile.mounts:
+            desc = m.description or "-"
+            lines.append(f"| `{m.resolved_target()}` | `{m.mode}` | {desc} |")
+
+    if profile.env:
+        lines.extend([
+            "",
+            "## Custom environment variables",
+            "",
+            "- Configured keys: " + ", ".join(f"`{k}`" for k in sorted(profile.env)),
+        ])
+
+    if profile.ssh.enabled:
+        aliases, _alias_map = parse_ssh_config_hosts(profile.ssh.config_path, profile.ssh.config_d_dir)
+        lines.extend([
+            "",
+            "## SSH access",
+            "",
+            f"- Dedicated agent SSH identity enabled (mode: `{profile.ssh.mode}`, host key checking: `{profile.ssh.strict_host_key_checking}`).",
+            "- The agent's SSH config is installed at `~/.ssh/config`; your personal host `~/.ssh` keys are not mounted.",
+        ])
+        if aliases:
+            lines.append("- Configured SSH host aliases: " + ", ".join(f"`{a}`" for a in aliases))
+        if profile.network.internet_access:
+            lines.append("- Network: direct internet access enabled (outbound SSH allowed).")
+        elif profile.ssh.allowed_hosts:
+            lines.append(
+                "- Network: restricted via allowlisted host SSH tunnel (`ProxyCommand`); allowed targets: "
+                + ", ".join(f"`{h}`" for h in profile.ssh.allowed_hosts)
+            )
+        else:
+            lines.append("- Network: direct internet is disabled and `ssh.allowed_hosts` is empty (outbound SSH is blocked).")
 
     if profile.features.persistent_memory:
         lines.extend([
@@ -1688,8 +1916,9 @@ def generate_all(
     gen_dir = state_dir / generated_subdir
 
     # Runtime directories expected by compose bind mounts.
-    for sub in ("empty", "logs", "clipboard"):
+    for sub in ("empty", "logs", "clipboard", "ssh"):
         (state_dir / sub).mkdir(parents=True, exist_ok=True)
+    os.chmod(state_dir / "ssh", 0o700)
     for aid in profile.enabled_agents():
         (state_dir / "browser" / aid).mkdir(parents=True, exist_ok=True)
         if aid == "claude":
@@ -1702,7 +1931,8 @@ def generate_all(
             (state_dir / "memory" / "agy" / "skills").mkdir(parents=True, exist_ok=True)
             (state_dir / "memory" / "agy" / "brain").mkdir(parents=True, exist_ok=True)
 
-    dockerfile_text = render_dockerfile(profile)
+    staged_reqs = _stage_pip_requirements(profile, state_dir)
+    dockerfile_text = render_dockerfile(profile, staged_requirements=staged_reqs)
     compose_text = render_compose(
         profile,
         state_dir,
@@ -1743,6 +1973,88 @@ def generate_all(
             render_postgres_init_script(pg_cfg),
             0o755,
         )
+
+    # Emit repo and extra mount manifests for container scripts (entrypoint, git, doctor).
+    repos_tsv = "".join(
+        f"{r.resolved_name()}\t{r.mode}\t{r.resolved_mount_path()}\n" for r in profile.repos
+    )
+    mounts_tsv_lines = [f"{m.resolved_target()}\t{m.mode}\n" for m in profile.mounts]
+    for repo in profile.repos:
+        if repo.overlay_dir.strip() and Path(repo.overlay_dir).expanduser().is_dir():
+            croot = repo.resolved_mount_path()
+            for rel in collect_repo_overlays(repo):
+                mounts_tsv_lines.append(f"{croot}/{rel}\tro\n")
+    mounts_tsv = "".join(mounts_tsv_lines)
+    _atomic_write(gen_dir / "repos.tsv", repos_tsv, 0o644)
+    _atomic_write(gen_dir / "mounts.tsv", mounts_tsv, 0o644)
+
+    # Stage sanitized SSH configuration when enabled.
+    if profile.ssh.enabled:
+        ssh_gen = gen_dir / "ssh"
+        ssh_gen.mkdir(parents=True, exist_ok=True)
+        key_p = Path(profile.ssh.key_path).expanduser().resolve()
+        validate_ssh_key_file(key_p, require_strict_perms=True)
+
+        use_tunnel = (not profile.network.internet_access) and bool(profile.ssh.allowed_hosts)
+
+        pub_text = extract_public_key_text(key_p)
+        has_pub_key = bool(pub_text)
+        if pub_text:
+            _atomic_write(ssh_gen / "id_agent.pub", pub_text + "\n", 0o644)
+
+        has_user_config = False
+        user_config_included_d = False
+        if profile.ssh.config_path.strip():
+            cp = Path(profile.ssh.config_path).expanduser().resolve()
+            if cp.is_file():
+                sanitized, user_config_included_d = sanitize_ssh_config_text(
+                    cp.read_text(encoding="utf-8", errors="replace"),
+                    strip_proxy_command=use_tunnel,
+                )
+                _atomic_write(ssh_gen / "user_config", sanitized, 0o644)
+                has_user_config = True
+
+        has_config_d = False
+        cd_gen = ssh_gen / "config.d"
+        if cd_gen.is_dir():
+            for old in cd_gen.iterdir():
+                if old.is_file() or old.is_symlink():
+                    old.unlink()
+        if profile.ssh.config_d_dir.strip():
+            dp = Path(profile.ssh.config_d_dir).expanduser().resolve()
+            if dp.is_dir():
+                cd_gen.mkdir(parents=True, exist_ok=True)
+                for child in sorted(dp.iterdir(), key=lambda p: p.name):
+                    if child.name.startswith(".") or child.is_symlink() or not child.is_file():
+                        continue
+                    sanitized, _ = sanitize_ssh_config_text(
+                        child.read_text(encoding="utf-8", errors="replace"),
+                        strip_proxy_command=use_tunnel,
+                    )
+                    _atomic_write(cd_gen / child.name, sanitized, 0o644)
+                    has_config_d = True
+
+        has_known_hosts = False
+        if profile.ssh.known_hosts_path.strip():
+            kp = Path(profile.ssh.known_hosts_path).expanduser().resolve()
+            if kp.is_file():
+                _atomic_write(
+                    ssh_gen / "known_hosts",
+                    kp.read_text(encoding="utf-8", errors="replace"),
+                    0o644,
+                )
+                has_known_hosts = True
+
+        client_cfg = render_ssh_client_config(
+            profile,
+            has_user_config=has_user_config,
+            has_config_d=has_config_d,
+            user_config_included_d=user_config_included_d,
+            has_known_hosts=has_known_hosts,
+            has_pub_key=has_pub_key,
+            use_tunnel=use_tunnel,
+        )
+        _atomic_write(ssh_gen / "client_config", client_cfg, 0o644)
 
     # Optional git-log metadata snapshot when git_mode == "log-only".
     if profile.effective_git_mode() == "log-only":

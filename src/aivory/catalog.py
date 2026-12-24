@@ -48,6 +48,7 @@ class ServiceSpec:
     suggested_toolchains: tuple[str, ...] = ()
     read_only: bool = False
     command: tuple[str, ...] = ()
+    config_hints: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -203,6 +204,19 @@ SERVICES: dict[str, ServiceSpec] = {
         ready_cmd=("pg_isready", "-q"),
         cli_cmd=("psql",),
         suggested_toolchains=("pg-client",),
+        config_hints=("/etc/postgresql/postgresql.conf",),
+    ),
+    "pgbouncer": ServiceSpec(
+        id="pgbouncer",
+        label="PgBouncer",
+        description="PostgreSQL connection pooler (connects to postgres sidecar on net_svc)",
+        default_image="docker.io/edoburu/pgbouncer:latest",
+        ports=(6432,),
+        default_user="sandbox",
+        default_password="sandbox",
+        default_database="app",
+        suggested_toolchains=("pg-client",),
+        config_hints=("/etc/pgbouncer/pgbouncer.ini", "/etc/pgbouncer/userlist.txt"),
     ),
     "mariadb": ServiceSpec(
         id="mariadb",
@@ -218,6 +232,7 @@ SERVICES: dict[str, ServiceSpec] = {
         ready_cmd=("healthcheck.sh", "--connect", "--innodb_initialized"),
         cli_cmd=("mariadb",),
         suggested_toolchains=("mariadb-client",),
+        config_hints=("/etc/mysql/conf.d/custom.cnf",),
     ),
     "mysql": ServiceSpec(
         id="mysql",
@@ -233,6 +248,7 @@ SERVICES: dict[str, ServiceSpec] = {
         ready_cmd=("mysqladmin", "ping", "-h", "127.0.0.1"),
         cli_cmd=("mysql",),
         suggested_toolchains=("mariadb-client",),
+        config_hints=("/etc/mysql/conf.d/custom.cnf",),
     ),
     "redis": ServiceSpec(
         id="redis",
@@ -245,6 +261,7 @@ SERVICES: dict[str, ServiceSpec] = {
         ready_cmd=("redis-cli", "ping"),
         cli_cmd=("redis-cli",),
         suggested_toolchains=("redis-tools",),
+        config_hints=("/usr/local/etc/redis/redis.conf",),
     ),
     "valkey": ServiceSpec(
         id="valkey",
@@ -257,6 +274,7 @@ SERVICES: dict[str, ServiceSpec] = {
         ready_cmd=("valkey-cli", "ping"),
         cli_cmd=("valkey-cli",),
         suggested_toolchains=("redis-tools",),
+        config_hints=("/usr/local/etc/valkey/valkey.conf",),
     ),
     "rabbitmq": ServiceSpec(
         id="rabbitmq",
@@ -267,6 +285,7 @@ SERVICES: dict[str, ServiceSpec] = {
         default_user="guest",
         default_password="guest",
         ready_cmd=("rabbitmq-diagnostics", "-q", "ping"),
+        config_hints=("/etc/rabbitmq/rabbitmq.conf", "/etc/rabbitmq/definitions.json"),
     ),
     "mongodb": ServiceSpec(
         id="mongodb",
@@ -280,6 +299,7 @@ SERVICES: dict[str, ServiceSpec] = {
         volume_target="/data/db",
         ready_cmd=("mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"),
         cli_cmd=("mongosh",),
+        config_hints=("/etc/mongod.conf",),
     ),
     "mailpit": ServiceSpec(
         id="mailpit",

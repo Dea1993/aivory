@@ -28,7 +28,7 @@ All generated runtime artifacts live here — **nothing is ever written into you
 | `compose.yml` | Generated rootless Podman compose stack |
 | `compose.squid.yml` | Separate compose stack generated only when launching with `aivory --squid` on an open-network profile |
 | `compose.masks.yml` | Bind-mount overrides covering secrets and read-only config paths |
-| `generated/` | Dynamic `AGENTS.md`, agent settings, `guard.py` hooks, Codex `requirements.toml`, Postgres init script |
+| `generated/` | Dynamic `AGENTS.md`, agent settings, `guard.py` hooks, Codex `requirements.toml`, `repos.tsv`/`mounts.tsv`, sanitized `ssh/` configs, Postgres init script |
 | `generated-squid/` | Parallel generated policy tree used exclusively by `aivory --squid` sessions |
 | `masks.list` | TSV manifest verified fail-closed by the container entrypoint at every start |
 | `masks.inodes` | Inode records tracking explicitly masked paths across parent-directory renames |
@@ -38,6 +38,7 @@ All generated runtime artifacts live here — **nothing is ever written into you
 | `browser/<agent>/` | Unix VNC socket (`vnc.sock`) and optional session recordings |
 | `memory/<agent>/` | Host-side persistent agent memory directories |
 | `clipboard/` | Temporary Unix socket for the image-only clipboard bridge |
+| `ssh/` | Temporary Unix sockets (`agent-*.sock`, `tunnel-*.sock`) and allowlist for the isolated SSH bridge |
 | `image.fingerprint` | Hash used to decide whether `aivory build` needs to rebuild the image |
 | `agents.stamp` | Timestamp bumped by `aivory update` to force refreshing agent CLI layers |
 
@@ -62,12 +63,21 @@ You never have to re-run `aivory config` to tweak a setting. Edit `~/.config/aiv
 
 Some profile fields are intentionally kept out of the wizard UI and can be edited directly in `~/.config/aivory/profiles/<name>.toml`:
 
+- **`repos[].mount_path`**: optional absolute container path overriding `/workspace/<repo>` (e.g., `/workspace/wubook/src` when sibling folders are mounted via `[[mounts]]`).
+- **`repos[].overlay_dir`**: optional host directory of read-only dummy/stub files overlaid over matching relative paths inside the repository. Fails closed if the directory is missing, automatically masks matching host `.pyc` / `__pycache__/*.pyc` bytecode files, verifies every overlay read-only in `masks.list`, and suppresses key-scanner warnings on the overlaid host files.
+- **`[[mounts]]`**: agnostic extra host mounts (`source`, `target`, `mode = "ro"|"rw"`, optional `apply_masks`, optional `description`). Directory mounts are secret-masked automatically unless `apply_masks = false`. Single-file mounts default to `apply_masks = false` and can intentionally overlay a file inside a repo/directory without colliding with masks.
+- **`[env]`**: non-secret custom environment variables injected into the agent container (protected keys like `HOME`, `PATH`, `HTTP_PROXY`, `SSH_AUTH_SOCK`, `AIVORY_*`, and provider API keys are rejected).
+- **`[ssh]`**: dedicated agent SSH identity (`enabled`, `mode = "agent"|"mount"`, `key_path`, `config_path`, `config_d_dir`, `known_hosts_path`, `strict_host_key_checking = "accept-new"|"yes"`, `allowed_hosts`).
 - **`image` / `proxy_image`**: override the sandbox image tag or Squid proxy image (`docker.io/ubuntu/squid:latest`).
 - **`agents.<id>.version` / `agents.<id>.effort`**: pin a specific agent CLI version or initial reasoning effort.
+- **`toolchain.pip_requirements` / `toolchain.pip_extra_args`**: host paths to `requirements.txt` files staged into the build context and installed into `/opt/venv` (with optional `pip` flags like `["--no-binary", "lxml,xmlsec"]`); editing a `requirements.txt` file automatically updates `image.fingerprint` and triggers a rebuild.
 - **`toolchain.dockerfile_snippet`**: raw Dockerfile instructions appended after agent/toolchain layers.
-- **`services.<id>` overrides**:
-  - `image` — custom container image tag.
+- **`services.<id>` overrides & custom sidecars**:
+  - `image` — custom container image tag (required for custom sidecars not in the built-in catalog, e.g. `[services.memcached]`).
+  - `ports` — list of container ports (required for custom sidecars; overrides catalog ports when set).
   - `local_port` / `extra_ports` — remap `localhost` forwards to resolve port conflicts (e.g., running both `mariadb` and `mysql`).
+  - `mounts` — list of `"host_path:container_path[:ro|rw]"` bind mounts into the sidecar container (e.g. `rabbitmq.conf`, `definitions.json`, `pgbouncer.ini`). Recommended host location: `~/.config/aivory/configs/<profile>/<service>/`.
+  - `command` — override container command args (`list[str]`).
   - `user`, `password`, `env` — override default sandbox credentials or environment variables.
   - `databases` — list of databases to create; when `postgres` lists more than one DB, `aivory` generates `generated/services/postgres-init.sh` to create each DB and load SQL files from `init_dir` (files named `<db>.<something>.sql` load in pass 2 into `<db>`).
 - **Per-repository mask rules** (inside `[[repos]]`):
@@ -120,6 +130,13 @@ Each agent receives dynamically generated policies tailored to your `[sandbox]` 
 
 Run `aivory doctor [agent]` at any time to verify all active guarantees dynamically from inside the container.
 
+### 5. Dedicated SSH identity & allowlisted tunnel
+- Personal `~/.ssh` keys are never mounted into the container.
+- In **`agent` mode** (default), `aivory` starts an ephemeral `ssh-agent` on the host with only the dedicated key loaded and mounts only its Unix socket (`/var/lib/aivory-ssh/agent-*.sock`, `:ro` directory); the private key file never enters the container.
+- In **`mount` mode**, only the dedicated private key is bind-mounted read-only at `/etc/aivory/ssh/id_agent` (explicitly denied to agent file-read tools and `guard.py` hooks).
+- Any `config_path` / `config_d_dir` provided by the user is sanitized (`IdentityFile`, `IdentityAgent`, `ForwardAgent`, `LocalCommand`, `PermitLocalCommand` stripped; `Include ...config.d/...` rewritten safely), with `IdentitiesOnly yes` and `ForwardAgent no` enforced at the top of `~/.ssh/config`.
+- When `internet_access = false` (or `aivory --squid` is active), outbound SSH is blocked unless `ssh.allowed_hosts` is configured, in which case `ssh_tunnel_bridge.py` runs on the host and forwards `ProxyCommand` connections strictly to the resolved `(host, port)` allowlist.
+
 ---
 
 ## Multi-Repository Workflow, Workdir & Wrappers
@@ -127,9 +144,9 @@ Run `aivory doctor [agent]` at any time to verify all active guarantees dynamica
 ### Workdir resolution
 
 When launching a session command (`aivory`, `shell`, `run`, `browser`), the starting directory inside the container is chosen in this order:
-1. If `-r <repo>` / `--repo <repo>` is passed: `/workspace/<repo>` (or `/workspace/<repo>/<workdir>` if that repo sets `workdir`).
-2. If your host `cwd` is inside one of the mounted repos: the matching `/workspace/<repo>/<relpath>`.
-3. If the profile has a single repo: `/workspace/<repo>/<workdir>` (or `/workspace/<repo>` if `workdir` is empty).
+1. If `-r <repo>` / `--repo <repo>` is passed: `<mount_path>` (or `<mount_path>/<workdir>` if that repo sets `workdir`).
+2. If your host `cwd` is inside one of the mounted repos: the matching `<mount_path>/<relpath>`.
+3. If the profile has a single repo: `<mount_path>/<workdir>` (or `<mount_path>` if `workdir` is empty).
 4. Otherwise (multiple repos, launched from outside): `/workspace`.
 
 ### Git modes (`features.git_mode`)

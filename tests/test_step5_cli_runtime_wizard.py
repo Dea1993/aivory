@@ -14,7 +14,7 @@ from pathlib import Path
 from unittest import mock
 
 from aivory import __version__
-from aivory.cli import main as cli_main
+from aivory.cli import format_post_config_guide, main as cli_main
 from aivory.profiles import (
     delete_draft,
     get_active_profile,
@@ -25,7 +25,7 @@ from aivory.profiles import (
     set_active_profile,
 )
 from aivory.runtime import AivoryRuntimeError, compose_cmd, prepare, resolve_workdir, show_logs, start_services
-from aivory.schema import NetworkConfig, RepoConfig, SandboxConfig, ServiceConfig, default_profile
+from aivory.schema import MountConfig, NetworkConfig, RepoConfig, SandboxConfig, ServiceConfig, SshConfig, default_profile
 from aivory.wizard import (
     available_commands_for_profile,
     build_profile_from_wizard_state,
@@ -51,6 +51,13 @@ class TestRuntimeHelpers(unittest.TestCase):
             single = default_profile("one", repos=[RepoConfig(path=str(r1), name="backend", workdir="src")])
             self.assertEqual(resolve_workdir(single, cwd=Path(tmp)), "/workspace/backend/src")
             self.assertEqual(resolve_workdir(single, cwd=r1 / "src" / "api"), "/workspace/backend/src/api")
+
+            custom = default_profile(
+                "custom",
+                repos=[RepoConfig(path=str(r1), name="wb-src", mount_path="/workspace/wubook/src")],
+            )
+            self.assertEqual(resolve_workdir(custom, cwd=Path(tmp)), "/workspace/wubook/src")
+            self.assertEqual(resolve_workdir(custom, cwd=r1 / "src" / "api"), "/workspace/wubook/src/src/api")
 
             multi = default_profile(
                 "multi",
@@ -159,6 +166,8 @@ class TestWizardLogic(unittest.TestCase):
             extra_apt="jq, sqlite3",
             extra_pip="httpx",
             extra_npm="",
+            pip_requirements="/tmp/requirements.txt",
+            pip_extra_args="--no-binary lxml",
             selected_services=["postgres", "redis"],
             service_init_dirs={"postgres": "/tmp/init"},
             selected_features=["browser_live", "db_cli", "service_logs"],
@@ -186,6 +195,14 @@ class TestWizardLogic(unittest.TestCase):
             sandbox_network_access=True,
             sandbox_allowed_domains="github.com *.npmjs.org",
             sandbox_allow_local_binding=True,
+            mounts=[MountConfig(source="/tmp/etc", target="/etc/app", mode="ro", description="App cfg")],
+            env={"APP_ENV": "sandbox"},
+            ssh_enabled=True,
+            ssh_mode="agent",
+            ssh_key_path="/tmp/agent_ed25519",
+            ssh_allowed_hosts="staging prod:2222",
+            service_mounts=[{"service": "postgres", "source": "/tmp/pg.conf", "target": "/etc/postgresql/postgresql.conf", "mode": "ro"}],
+            custom_services=[{"id": "memcached", "image": "docker.io/library/memcached:1.6", "ports": "11211", "command": ""}],
         )
         self.assertEqual(p.validate(), [])
         self.assertEqual(p.effective_git_mode(), "host-ro")
@@ -200,6 +217,7 @@ class TestWizardLogic(unittest.TestCase):
         self.assertIn("aivory logs [target]", cmds)
         self.assertIn("aivory db-reset [service]", cmds)
         self.assertIn("aivory --squid [cmd]", cmds)
+        self.assertIn("aivory ssh-keygen [profile]", cmds)
 
         # JSON draft state round-trip (preserves active tab, preset/custom split, and profile fields).
         state = profile_to_wizard_state(p, active_tab="tab-services")
@@ -447,6 +465,33 @@ class TestCliCommands(unittest.TestCase):
                     self.assertEqual(rc, 0)
                     self.assertTrue(m_start.call_args.kwargs["force_squid"])
                     self.assertEqual(m_run.call_args.args[4], "shell")
+
+                # CLI ssh-keygen command
+                rc, out, _ = self._run_cli(["ssh-keygen", "myprof"])
+                self.assertEqual(rc, 0)
+                self.assertIn("myprof_ed25519", out)
+                self.assertTrue((Path(tmp) / "cfg" / "ssh" / "myprof_ed25519").is_file())
+                self.assertTrue((Path(tmp) / "cfg" / "ssh" / "myprof_ed25519.pub").is_file())
+
+                # Post init/config checklist output
+                p_guide = default_profile(
+                    "wubook",
+                    repos=[RepoConfig(path=str(r1), name="repo1", overlay_dir=str(Path(tmp) / "missing_ov"))],
+                )
+                p_guide.services["rabbitmq"] = ServiceConfig(enabled=True)
+                p_guide.services["pgbouncer"] = ServiceConfig(
+                    enabled=True,
+                    mounts=[f"{Path(tmp) / 'missing_pgbouncer.ini'}:/etc/pgbouncer/pgbouncer.ini:ro"],
+                )
+                p_guide.mounts = [MountConfig(source=str(Path(tmp) / "missing_etc"), target="/etc/wb", mode="ro")]
+                p_guide.ssh = SshConfig(enabled=True, key_path=str(Path(tmp) / "missing_key"))
+                guide = format_post_config_guide(p_guide, Path(tmp) / "cfg" / "profiles" / "wubook.toml")
+                self.assertIn("Config & files checklist:", guide)
+                self.assertIn("/configs/wubook/", guide)
+                self.assertIn("overlay_dir", guide)
+                self.assertIn("/etc/rabbitmq/rabbitmq.conf", guide)
+                self.assertIn("[missing — create before launch]", guide)
+                self.assertIn("aivory ssh-keygen wubook", guide)
             finally:
                 if old_cfg is None:
                     os.environ.pop("AIVORY_CONFIG_DIR", None)

@@ -31,12 +31,14 @@ from aivory.schema import (
     AgentConfig,
     FeaturesConfig,
     MaskConfig,
+    MountConfig,
     NetworkConfig,
     Profile,
     RepoConfig,
     ResourcesConfig,
     SandboxConfig,
     ServiceConfig,
+    SshConfig,
     ToolchainConfig,
     ValidationError,
     default_profile,
@@ -60,6 +62,7 @@ class TestCatalogAndAssets(unittest.TestCase):
         self.assertIn("redis", SERVICES)
         self.assertIn("valkey", SERVICES)
         self.assertIn("rabbitmq", SERVICES)
+        self.assertIn("pgbouncer", SERVICES)
         self.assertIn("mongodb", SERVICES)
         self.assertIn("mailpit", SERVICES)
         self.assertIn("minio", SERVICES)
@@ -125,6 +128,8 @@ class TestSchemaAndToml(unittest.TestCase):
                 extra_apt=["jq", "curl"],
                 extra_pip=["pytest", "httpx"],
                 extra_npm=["typescript"],
+                pip_requirements=["~/Projects/app/requirements.txt"],
+                pip_extra_args=["--no-binary", "lxml,xmlsec"],
                 dockerfile_snippet='RUN echo "custom layer"\nRUN echo "second line"',
             ),
             services={
@@ -402,6 +407,87 @@ session_git = false
         self.assertEqual(reloaded_log.features.git_log_limit, 50)
         p_log.features.git_log_limit = 0
         self.assertTrue(any("git_log_limit" in e for e in p_log.validate()))
+
+    def test_mounts_env_ssh_and_repo_mount_path_round_trip_and_validation(self) -> None:
+        p = default_profile(
+            "wubook",
+            repos=[
+                RepoConfig(
+                    path="/tmp/wb/src",
+                    name="wubook-src",
+                    mount_path="/workspace/wubook/src",
+                    overlay_dir="/tmp/wb/overlay",
+                )
+            ],
+        )
+        p.mounts = [
+            MountConfig(source="/tmp/wb/etc", target="/workspace/wubook/etc", mode="ro", description="App configs"),
+            MountConfig(source="/tmp/wb/dev.ini", target="/workspace/wubook/etc/secrets.ini", mode="ro", apply_masks=False),
+        ]
+        p.env = {"WUBOOK_CFG": "/workspace/wubook/etc/dev.ini"}
+        p.ssh = SshConfig(
+            enabled=True,
+            mode="agent",
+            key_path="~/.config/aivory/ssh/wubook_ed25519",
+            config_path="~/.ssh/config",
+            config_d_dir="~/.ssh/config.d",
+            known_hosts_path="~/.ssh/known_hosts",
+            strict_host_key_checking="yes",
+            allowed_hosts=["staging", "10.0.0.5:2222"],
+        )
+        p.check()
+        reloaded = profile_from_toml(profile_to_toml(p))
+        self.assertEqual(reloaded, p)
+
+        # Validation failures: forbidden mount target, protected env, missing ssh key_path, bad port
+        bad_repo = default_profile("bad1", repos=[RepoConfig(path="/tmp/r", mount_path="/etc/aivory/evil")])
+        self.assertTrue(any("protected sandbox path" in e for e in bad_repo.validate()))
+
+        bad_mount = default_profile("bad2", repos=[RepoConfig(path="/tmp/r")])
+        bad_mount.mounts = [MountConfig(source="/tmp/x", target="/opt/aivory/bin")]
+        self.assertTrue(any("protected sandbox path" in e for e in bad_mount.validate()))
+
+        bad_env = default_profile("bad3", repos=[RepoConfig(path="/tmp/r")])
+        bad_env.env = {"AIVORY_SECRET": "1", "HTTP_PROXY": "x"}
+        errs_env = bad_env.validate()
+        self.assertTrue(any("env.AIVORY_SECRET" in e for e in errs_env))
+        self.assertTrue(any("env.HTTP_PROXY" in e for e in errs_env))
+
+        bad_ssh = default_profile("bad4", repos=[RepoConfig(path="/tmp/r")])
+        bad_ssh.ssh = SshConfig(enabled=True, mode="badmode", key_path="", allowed_hosts=["host:99999"])
+        errs_ssh = bad_ssh.validate()
+        self.assertTrue(any("ssh.mode" in e for e in errs_ssh))
+        self.assertTrue(any("ssh.key_path" in e for e in errs_ssh))
+        self.assertTrue(any("invalid port" in e for e in errs_ssh))
+
+    def test_service_mounts_command_and_custom_sidecars(self) -> None:
+        p = default_profile("svcmount", repos=[RepoConfig(path="/tmp/r")])
+        p.services["rabbitmq"] = ServiceConfig(
+            enabled=True,
+            mounts=["~/.config/aivory/configs/svcmount/rabbitmq/rabbitmq.conf:/etc/rabbitmq/rabbitmq.conf:ro"],
+        )
+        p.services["pgbouncer"] = ServiceConfig(
+            enabled=True,
+            mounts=["~/.config/aivory/configs/svcmount/pgbouncer/pgbouncer.ini:/etc/pgbouncer/pgbouncer.ini"],
+        )
+        p.services["memcached"] = ServiceConfig(
+            enabled=True,
+            image="docker.io/library/memcached:1.6",
+            ports=[11211],
+            command=["memcached", "-m", "64"],
+        )
+        p.check()
+        reloaded = profile_from_toml(profile_to_toml(p))
+        self.assertEqual(reloaded, p)
+        self.assertEqual(
+            reloaded.effective_forwards(),
+            ["11211:memcached:11211", "6432:pgbouncer:6432", "5672:rabbitmq:5672"],
+        )
+
+        # Invalid mount format
+        bad = default_profile("badsvc", repos=[RepoConfig(path="/tmp/r")])
+        bad.services["rabbitmq"] = ServiceConfig(enabled=True, mounts=["relative/target"])
+        self.assertTrue(any("invalid mount" in e for e in bad.validate()))
 
 
 class TestProfilesCrud(unittest.TestCase):

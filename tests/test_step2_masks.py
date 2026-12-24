@@ -16,6 +16,7 @@ from aivory.masks import (
 from aivory.schema import (
     AgentConfig,
     MaskConfig,
+    MountConfig,
     Profile,
     RepoConfig,
     default_profile,
@@ -313,6 +314,105 @@ class TestMasksEngine(unittest.TestCase):
                 rep_m = generate_masks(p_m, state)
                 self.assertIn("/workspace/proj/.git", rep_m.dirs_masked)
                 self.assertIn("D\t/workspace/proj/.git", rep_m.masks_list_path.read_text(encoding="utf-8"))
+
+    def test_custom_mount_path_extra_mounts_and_file_overlay(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src_repo = root / "wb" / "src"
+            ext_etc = root / "wb" / "etc"
+            dev_env = root / "wb" / "dev.env"
+            state = root / "state"
+            (src_repo / ".git").mkdir(parents=True)
+            (src_repo / "app.py").write_text("print(1)\n", encoding="utf-8")
+            ext_etc.mkdir(parents=True)
+            (ext_etc / "config.ini").write_text("[app]\nok=1\n", encoding="utf-8")
+            (ext_etc / ".env").write_text("REAL_PASS=secret\n", encoding="utf-8")
+            dev_env.write_text("DEV_PASS=sandbox\n", encoding="utf-8")
+
+            p = default_profile(
+                "wubook",
+                repos=[RepoConfig(path=str(src_repo), name="wb-src", mount_path="/workspace/wubook/src")],
+            )
+            p.mounts = [
+                MountConfig(source=str(ext_etc), target="/workspace/wubook/etc", mode="ro"),
+                MountConfig(source=str(dev_env), target="/workspace/wubook/etc/.env", mode="ro", apply_masks=False),
+            ]
+            rep = generate_masks(p, state, scan_keys=True)
+            self.assertIn("/workspace/wubook/src/.git", rep.dirs_masked)
+            self.assertNotIn("/workspace/wubook/etc/.env", rep.files_masked)
+            (ext_etc / "secrets").mkdir()
+            (ext_etc / "secrets" / "vault.key").write_text("SECRET", encoding="utf-8")
+            rep2 = generate_masks(p, state)
+            self.assertIn("/workspace/wubook/etc/secrets", rep2.dirs_masked)
+
+    def test_repo_overlay_dir_and_pyc_masking_and_key_suppression(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            ov = root / "overlay"
+            state = root / "state"
+            (repo / ".git").mkdir(parents=True)
+            (repo / "wlibs" / "__pycache__").mkdir(parents=True)
+            (repo / "zapp").mkdir(parents=True)
+
+            # Real files with private keys + compiled pyc
+            (repo / "wlibs" / "syms.py").write_text('CREDS = {"private_key": "REAL"}\n', encoding="utf-8")
+            (repo / "wlibs" / "syms.pyc").write_bytes(b"real-pyc")
+            (repo / "wlibs" / "__pycache__" / "syms.cpython-313.pyc").write_bytes(b"real-pyc")
+            (repo / "zapp" / "auth.json").write_text('{"private_key": "REAL"}\n', encoding="utf-8")
+
+            # Dummy overlay files
+            (ov / "wlibs").mkdir(parents=True)
+            (ov / "zapp").mkdir(parents=True)
+            dummy_py = ov / "wlibs" / "syms.py"
+            dummy_py.write_text('CREDS = {"private_key": "DUMMY"}\n', encoding="utf-8")
+            dummy_json = ov / "zapp" / "auth.json"
+            dummy_json.write_text('{"private_key": "DUMMY"}\n', encoding="utf-8")
+
+            p = default_profile("ovtest", repos=[RepoConfig(path=str(repo), name="repo", overlay_dir=str(ov))])
+            rep = generate_masks(p, state, scan_keys=True)
+
+            # No private key warnings for overlaid files
+            self.assertFalse(any("syms.py" in w or "auth.json" in w for w in rep.warnings), rep.warnings)
+            # Overlays are read-only in masks.list and compose.masks.yml
+            self.assertIn("/workspace/repo/wlibs/syms.py", rep.readonly_paths)
+            self.assertIn("/workspace/repo/zapp/auth.json", rep.readonly_paths)
+            # Matching host .pyc files are masked empty
+            self.assertIn("/workspace/repo/wlibs/syms.pyc", rep.files_masked)
+            self.assertIn("/workspace/repo/wlibs/__pycache__/syms.cpython-313.pyc", rep.files_masked)
+            compose_txt = rep.compose_masks_path.read_text(encoding="utf-8")
+            self.assertIn(str(dummy_py), compose_txt)
+            self.assertIn(str(dummy_json), compose_txt)
+
+            # Missing overlay_dir fails closed
+            p_missing = default_profile(
+                "ovmiss",
+                repos=[RepoConfig(path=str(repo), name="repo", overlay_dir=str(root / "nonexistent"))],
+            )
+            with self.assertRaises(MaskError):
+                generate_masks(p_missing, state)
+
+    def test_directory_override_mount_prunes_real_host_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            sandbox_sd = root / "sandbox_static_data"
+            state = root / "state"
+            (repo / ".git").mkdir(parents=True)
+            (repo / ".static_data" / "ssl").mkdir(parents=True)
+            (repo / ".static_data" / "ssl" / "ssl.key").write_text("BEGIN PRIVATE KEY\nREAL\n", encoding="utf-8")
+            (repo / ".static_data" / "kring").write_text("REAL_KRING", encoding="utf-8")
+            (sandbox_sd / "ssl").mkdir(parents=True)
+            (sandbox_sd / "kring").write_text("SANDBOX_KRING", encoding="utf-8")
+
+            p = default_profile("sdov", repos=[RepoConfig(path=str(repo), name="repo")])
+            p.mounts = [
+                MountConfig(source=str(sandbox_sd), target="/workspace/repo/.static_data", mode="rw", apply_masks=False),
+            ]
+            rep = generate_masks(p, state, scan_keys=True)
+            self.assertEqual(rep.warnings, [])
+            self.assertNotIn("/workspace/repo/.static_data/ssl/ssl.key", rep.files_masked)
+            self.assertNotIn("/workspace/repo/.static_data", rep.dirs_masked)
 
 
 if __name__ == "__main__":

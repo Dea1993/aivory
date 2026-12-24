@@ -54,27 +54,42 @@ if [ -z "$git_mode" ]; then
 fi
 
 # Verify .git protection matches configured git_mode.
-for entry in ${AIVORY_REPOS:-}; do
-  rname="${entry%%:*}"
+repo_entries() {
+  if [ -f "$GEN/repos.tsv" ]; then
+    while IFS=$'\t' read -r rname rmode rpath; do
+      [ -n "${rname:-}" ] || continue
+      printf '%s\t%s\t%s\n' "$rname" "$rmode" "${rpath:-$WORKSPACE/$rname}"
+    done < "$GEN/repos.tsv"
+  else
+    for entry in ${AIVORY_REPOS:-}; do
+      rname="${entry%%:*}"
+      rmode="${entry#*:}"
+      [ -n "$rname" ] || continue
+      printf '%s\t%s\t%s\n' "$rname" "$rmode" "$WORKSPACE/$rname"
+    done
+  fi
+}
+
+while IFS=$'\t' read -r rname _rmode rpath; do
   [ -n "$rname" ] || continue
   case "$git_mode" in
     session|log-only|none)
-      if [ -d "$WORKSPACE/$rname/.git" ] && [ -n "$(ls -A "$WORKSPACE/$rname/.git" 2>/dev/null)" ]; then
-        say "REAL GIT HISTORY VISIBLE: $WORKSPACE/$rname/.git"
+      if [ -d "$rpath/.git" ] && [ -n "$(ls -A "$rpath/.git" 2>/dev/null)" ]; then
+        say "REAL GIT HISTORY VISIBLE: $rpath/.git"
         bad=1
       fi ;;
     host-ro)
-      if [ -d "$WORKSPACE/$rname/.git" ] && [ -w "$WORKSPACE/$rname/.git" ]; then
-        say "NOT READ-ONLY (.git): $WORKSPACE/$rname/.git"
+      if [ -d "$rpath/.git" ] && [ -w "$rpath/.git" ]; then
+        say "NOT READ-ONLY (.git): $rpath/.git"
         bad=1
       fi ;;
     host-rw)
-      if [ -d "$WORKSPACE/$rname/.git/hooks" ] && [ -w "$WORKSPACE/$rname/.git/hooks" ]; then
-        say "NOT READ-ONLY (.git/hooks): $WORKSPACE/$rname/.git/hooks"
+      if [ -d "$rpath/.git/hooks" ] && [ -w "$rpath/.git/hooks" ]; then
+        say "NOT READ-ONLY (.git/hooks): $rpath/.git/hooks"
         bad=1
       fi ;;
   esac
-done
+done < <(repo_entries)
 if [ "$bad" -ne 0 ]; then
   say "ERROR: the sandbox mounts are not as expected, refusing to start."
   exit 1
@@ -208,6 +223,13 @@ if [ -f "$GEN/agy/mcp_config.json" ]; then
 fi
 if [ -f "$GEN/agy/hooks.json" ]; then
   install -m 0644 "$GEN/agy/hooks.json" "$HOME/.gemini/config/hooks.json"
+fi
+
+if [ "${AIVORY_SSH_ENABLED:-0}" = "1" ] && [ -f "$GEN/ssh/client_config" ]; then
+  mkdir -p "$HOME/.ssh"
+  chmod 700 "$HOME/.ssh"
+  install -m 0600 "$GEN/ssh/client_config" "$HOME/.ssh/config"
+  [ -e "$HOME/.ssh/known_hosts" ] || ( umask 077; : > "$HOME/.ssh/known_hosts" )
 fi
 
 # API keys saved by the first login (personal, kept in the agent's home volume).
@@ -383,7 +405,7 @@ start_browser() {
 # --- 5. Multi-repo session git (one isolated baseline per rw repo) -------------
 session_git_repo() {
   local repo_name=$1
-  local repo_root="$WORKSPACE/$repo_name"
+  local repo_root=${2:-$WORKSPACE/$repo_name}
   local gdir="$SESSION_GIT_ROOT/$repo_name"
   local t0=$SECONDS first=0 max="${SESSION_GIT_MAX_FILE_MB:-10}"
 
@@ -433,7 +455,7 @@ session_git_repo() {
 
 session_git_all() {
   [ "$git_mode" = "session" ] || return 0
-  [ -n "${AIVORY_REPOS:-}" ] || return 0
+  [ -n "${AIVORY_REPOS:-}" ] || [ -s "$GEN/repos.tsv" ] || return 0
   mkdir -p "$SESSION_GIT_ROOT"
   exec 9>>"$HOME/.aivory/session-git.lock"
   if ! flock -xn 9; then
@@ -441,13 +463,11 @@ session_git_all() {
     say "another aivory session of $agent is running: keeping its session git baselines"
     return 0
   fi
-  for entry in ${AIVORY_REPOS:-}; do
-    rname="${entry%%:*}"
-    rmode="${entry#*:}"
+  while IFS=$'\t' read -r rname rmode rpath; do
     if [ "$rmode" = "rw" ] && [ -n "$rname" ]; then
-      session_git_repo "$rname"
+      session_git_repo "$rname" "$rpath"
     fi
-  done
+  done < <(repo_entries)
   flock -s 9
 }
 

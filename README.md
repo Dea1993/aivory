@@ -2,14 +2,15 @@
 
 Polymorphic rootless Podman sandbox for coding agents (**Claude Code**, **Codex**, **Antigravity CLI**).
 
-Each environment is defined by a **TOML profile** (`~/.config/aivory/profiles/<name>.toml`) configured through a **Textual TUI wizard**. You can mount one or more repositories (`rw` or `ro`), choose which agents, toolchains, extra packages, and sidecar services to install, tune the inner bubblewrap sandbox, and customize secret masks.
+Each environment is defined by a **TOML profile** (`~/.config/aivory/profiles/<name>.toml`) configured through a **Textual TUI wizard**. You can mount one or more repositories (`rw` or `ro`, with optional custom container `mount_path`), add agnostic extra host mounts (`[[mounts]]`) and non-secret environment variables (`[env]`), choose which agents, toolchains, extra packages, and sidecar services to install, tune the inner bubblewrap sandbox, assign a dedicated agent SSH identity (`[ssh]`), and customize secret masks.
 
 ## Security Guarantees
 
 - **Rootless Podman**: container user mapped to your UID (`keep-id`), read-only root filesystem, `cap_drop: ALL`, `no-new-privileges`.
 - **Configurable network + `--squid` override**: by default, `internal` networks with no direct access to the internet or host services (each agent reaches only its own provider through a dedicated Squid allowlist proxy). You can enable direct internet access per profile during `aivory init`/`config` and still force Squid for a single launch with `aivory --squid`.
 - **Customizable inner bubblewrap sandbox**: enable/disable nested bubblewrap (`bwrap` / `codex sandbox` / `agy --sandbox`), configure commands allowed to run outside bubblewrap (Claude Code), extra `allowWrite`/`denyRead` paths, approval/bypass policies, and inner sandbox network access.
-- **Fail-closed secret masking**: customizable default preset (`.git`, `.env*`, keys/certificates, `secrets/`, cloud credentials, and `readonly_paths` for agent/editor configs), inode tracking against renames, and startup verification.
+- **Fail-closed secret masking**: customizable default preset (`.git`, `.env*`, keys/certificates, `secrets/`, cloud credentials, and `readonly_paths` for agent/editor configs), inode tracking against renames, and startup verification — applied across repositories and directory extra mounts.
+- **Dedicated agent SSH identity (`[ssh]`)**: assign the agent its own keypair (`aivory ssh-keygen`) rather than exposing your personal `~/.ssh`, using an isolated host `ssh-agent` (default) or a read-only key mount, sanitized `ssh_config`/`config.d/`, and an optional allowlisted host SSH tunnel when `internet_access = false`.
 - **Configurable Git mode (`session` / `log-only` / `host-ro` / `host-rw` / `none`)**: by default real `.git` directories stay hidden and each `rw` repo gets an isolated single-commit `session-git` baseline; you can also provide a read-only commit-log snapshot with no diffs (`log-only`), expose real `.git` read-only (`host-ro`) or writable with protected `.git/hooks` (`host-rw`), or disable `git` entirely (`none`).
 - **Tamper-proof agent policies**: `AGENTS.md`, managed settings, and `guard.py` hooks are generated dynamically in `~/.local/state/aivory/<profile>/generated/` (never written into your repositories).
 
@@ -65,7 +66,7 @@ aivory profile list
 aivory profile use <name>
 aivory profile show [name]
 aivory config [name]
-aivory profile add-repo ~/Projects/other-repo --ro
+aivory profile add-repo ~/Projects/other-repo --ro [--mount-path /workspace/other/src]
 aivory profile rm-repo other-repo
 aivory profile delete <name>
 ```
@@ -86,6 +87,7 @@ aivory psql|mariadb|mysql|redis|valkey|mongosh [args...]  sidecar CLIs
 aivory logs [target]                             follow output captured by `make <target>`
 aivory doctor [agent]                            run full self-test
 aivory status                                    show configuration and running containers
+aivory ssh-keygen [profile]                       generate a dedicated ed25519 SSH keypair for the agent
 aivory build [--force]                           (re)build the sandbox image
 aivory update                                    update base images and agent CLIs
 aivory proxy-log [agent]                         inspect Squid proxy logs

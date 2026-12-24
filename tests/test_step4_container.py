@@ -732,6 +732,129 @@ class TestContainerScripts(unittest.TestCase):
             self.assertNotEqual(fail_lo.returncode, 0)
             self.assertIn("REAL GIT HISTORY VISIBLE", fail_lo.stderr)
 
+    def test_custom_mount_path_repos_tsv_and_ssh_setup(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            ws = root / "workspace"
+            gen = root / "generated"
+            app = ws / "wubook" / "src"
+            home.mkdir()
+            (app / ".git").mkdir(parents=True)
+            (app / "main.py").write_text("print('wb')\n", encoding="utf-8")
+            (gen / "ssh").mkdir(parents=True)
+            (gen / "ssh" / "client_config").write_text("Host *\n  IdentitiesOnly yes\n", encoding="utf-8")
+            (gen / "repos.tsv").write_text(f"wb-src\trw\t{app}\n", encoding="utf-8")
+            masks_file = root / "masks.list"
+            masks_file.write_text("", encoding="utf-8")
+
+            env = {
+                **os.environ,
+                "HOME": str(home),
+                "AGENT": "claude",
+                "AIVORY_AV_DIR": str(ASSETS),
+                "AIVORY_GEN_DIR": str(gen),
+                "AIVORY_MASKS_FILE": str(masks_file),
+                "AIVORY_WORKSPACE": str(ws),
+                "AIVORY_SESSION_GIT_ROOT": str(home / "session-git"),
+                "AIVORY_GIT_MODE": "session",
+                "AIVORY_SSH_ENABLED": "1",
+                "AIVORY_SIDECARS": "",
+                "AIVORY_FORWARDS": "",
+                "AIVORY_BROWSER_ENABLED": "0",
+            }
+            res = subprocess.run(
+                ["bash", str(ENTRYPOINT), "run", "true"],
+                env=env,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertTrue((home / "session-git" / "wb-src" / "HEAD").is_file())
+            self.assertTrue((home / ".ssh" / "config").is_file())
+            self.assertEqual(os.stat(home / ".ssh" / "config").st_mode & 0o777, 0o600)
+
+            # git wrapper resolves custom mount_path from repos.tsv
+            (app / "new.txt").write_text("hi\n", encoding="utf-8")
+            gres = subprocess.run(
+                [str(GIT_WRAPPER), "status", "--short"],
+                cwd=app,
+                env={**env, "AIVORY_GIT_MODE": "session"},
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(gres.returncode, 0, gres.stderr)
+            self.assertEqual(gres.stdout.strip(), "?? new.txt")
+
+    def test_ssh_tunnel_bridge_and_client(self) -> None:
+        import socket
+        import threading
+        import time
+
+        bridge = ASSETS / "ssh_tunnel_bridge.py"
+        client = CONTAINER_DIR / "tools" / "ssh_tunnel_client.py"
+
+        # Start an echo TCP server on 127.0.0.1:ephemeral
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(2)
+        port = srv.getsockname()[1]
+
+        def echo_worker() -> None:
+            conn, _ = srv.accept()
+            with conn:
+                data = conn.recv(64)
+                conn.sendall(b"ECHO:" + data)
+
+        t = threading.Thread(target=echo_worker, daemon=True)
+        t.start()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sock_path = root / "tunnel.sock"
+            allow_path = root / "allow.json"
+            allow_path.write_text(json.dumps([["127.0.0.1", port]]) + "\n", encoding="utf-8")
+            bproc = subprocess.Popen(
+                ["python3", "-I", str(bridge), str(sock_path), str(allow_path)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            try:
+                for _ in range(30):
+                    if sock_path.exists():
+                        break
+                    time.sleep(0.1)
+                self.assertTrue(sock_path.exists())
+
+                cenv = {**os.environ, "AIVORY_SSH_TUNNEL_SOCK": str(sock_path)}
+                ok_res = subprocess.run(
+                    ["python3", str(client), "127.0.0.1", str(port)],
+                    input=b"hello",
+                    env=cenv,
+                    capture_output=True,
+                    timeout=5,
+                    check=False,
+                )
+                self.assertEqual(ok_res.returncode, 0, ok_res.stderr)
+                self.assertEqual(ok_res.stdout, b"ECHO:hello")
+
+                deny_res = subprocess.run(
+                    ["python3", str(client), "example.com", "22"],
+                    input=b"",
+                    env=cenv,
+                    capture_output=True,
+                    timeout=5,
+                    check=False,
+                )
+                self.assertNotEqual(deny_res.returncode, 0)
+                self.assertIn(b"not allowed", deny_res.stderr)
+            finally:
+                bproc.terminate()
+                bproc.wait(timeout=3)
+                srv.close()
+
 
 if __name__ == "__main__":
     unittest.main()

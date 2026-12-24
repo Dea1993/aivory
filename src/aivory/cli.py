@@ -6,8 +6,10 @@ import sys
 from pathlib import Path
 
 from . import __version__
-from .catalog import AGENTS
+from .catalog import AGENTS, SERVICES
 from .profiles import (
+    config_dir,
+    configs_dir,
     delete_draft,
     delete_profile,
     get_active_profile,
@@ -39,7 +41,8 @@ from .runtime import (
     sidecar_exec,
     start_services,
 )
-from .schema import Profile, RepoConfig, ValidationError
+from .schema import Profile, RepoConfig, ValidationError, parse_service_mount
+from .ssh import generate_ssh_keypair
 from .wizard import available_commands_for_profile, run_wizard
 
 CLI_SERVICE_MAP = {
@@ -110,8 +113,10 @@ def _print_help(explicit_profile: str | None) -> int:
         "  profile use <name>             Set the active profile",
         "  profile show [name]            Show profile summary",
         "  profile delete <name>          Delete a profile",
-        "  profile add-repo <path> [--name N] [--ro|--rw] [--workdir W]",
+        "  profile add-repo <path> [--name N] [--ro|--rw] [--workdir W] [--mount-path P] [--overlay-dir D]",
         "  profile rm-repo <name>         Remove a repository from the profile",
+        "  ssh-keygen [profile] [--out P] [--passphrase] [--force]",
+        "                                 Generate a dedicated ed25519 SSH key for the agent",
         "",
         "Session & tools:",
         "  [claude|codex|agy] [args...]   Start default or selected agent",
@@ -140,6 +145,88 @@ def _print_help(explicit_profile: str | None) -> int:
         pass
     print("\n".join(lines))
     return 0
+
+
+def format_post_config_guide(
+    profile: Profile,
+    profile_path: Path,
+    *,
+    updated: bool = False,
+) -> str:
+    """Return a user-friendly summary of where to place external/sidecar config files."""
+    action = "Updated" if updated else "Saved"
+    lines: list[str] = [f"{action} profile '{profile.name}' to {profile_path}"]
+
+    enabled_svcs = profile.enabled_services()
+    has_ssh_missing = bool(
+        profile.ssh.enabled
+        and profile.ssh.key_path.strip()
+        and not Path(profile.ssh.key_path).expanduser().is_file()
+    )
+    has_overlays = any(r.overlay_dir.strip() for r in profile.repos)
+    has_reqs = bool(profile.toolchain.pip_requirements)
+    if enabled_svcs or profile.mounts or has_overlays or has_reqs or has_ssh_missing:
+        cfg_root = configs_dir(profile.name)
+        lines.extend([
+            "",
+            "Config & files checklist:",
+            f"  Recommended host folder for external/sidecar configs: {cfg_root}/",
+            "  (Keep outside repositories; use sandbox credentials only, never production secrets.)",
+        ])
+        for r in profile.repos:
+            if not r.overlay_dir.strip():
+                continue
+            ov_p = Path(r.overlay_dir).expanduser()
+            if ov_p.is_dir():
+                count = sum(1 for p in ov_p.rglob("*") if p.is_file())
+                lines.append(f"  - repo '{r.resolved_name()}' overlay_dir: {r.overlay_dir} ({count} overlay file(s))")
+            else:
+                lines.append(f"  - repo '{r.resolved_name()}' overlay_dir: {r.overlay_dir} [missing — create before launch]")
+        for req_p in profile.toolchain.pip_requirements:
+            rp = Path(req_p).expanduser()
+            status = "" if rp.is_file() else " [missing — create before build]"
+            lines.append(f"  - pip_requirements: {req_p}{status}")
+        for m in profile.mounts:
+            src_p = Path(m.source).expanduser()
+            status = "" if src_p.exists() else " [missing — create before launch]"
+            lines.append(f"  - extra mount: {m.source} -> {m.resolved_target()} [{m.mode}]{status}")
+
+        for sid in enabled_svcs:
+            scfg = profile.services[sid]
+            spec = SERVICES.get(sid)
+            if scfg.init_dir.strip():
+                ip = Path(scfg.init_dir).expanduser()
+                status = "" if ip.exists() else " [missing — create before launch]"
+                lines.append(f"  - service '{sid}' init_dir: {scfg.init_dir}{status}")
+            for mspec in scfg.mounts:
+                host_raw, c_target, m_mode = parse_service_mount(mspec)
+                hp = Path(host_raw).expanduser()
+                status = "" if hp.exists() else " [missing — create before launch]"
+                lines.append(f"  - service '{sid}' mount: {host_raw} -> {c_target} [{m_mode}]{status}")
+            if not scfg.mounts and spec and spec.config_hints:
+                hints = ", ".join(spec.config_hints)
+                lines.append(
+                    f"  - service '{sid}' optional config: put files in {cfg_root / sid}/ "
+                    f"and mount in {profile_path} (e.g. {hints})"
+                )
+
+        if has_ssh_missing:
+            lines.append(
+                f"  - SSH private key missing ({profile.ssh.key_path}): run `aivory ssh-keygen {profile.name}`"
+            )
+
+    lines.extend([
+        "",
+        "Next steps:",
+        *(
+            [f"  aivory ssh-keygen {profile.name}"]
+            if has_ssh_missing
+            else []
+        ),
+        f"  aivory -p {profile.name} build",
+        f"  aivory -p {profile.name} doctor",
+    ])
+    return "\n".join(lines)
 
 
 def _cmd_profile(explicit_profile: str | None, args: list[str]) -> int:
@@ -179,12 +266,14 @@ def _cmd_profile(explicit_profile: str | None, args: list[str]) -> int:
 
     if sub == "add-repo":
         if not rest:
-            return _die("usage: aivory profile add-repo <path> [--name N] [--ro|--rw] [--workdir W]")
+            return _die("usage: aivory profile add-repo <path> [--name N] [--ro|--rw] [--workdir W] [--mount-path P] [--overlay-dir D]")
         profile, _ = _resolve_profile(explicit_profile)
         path = str(Path(rest[0]).expanduser().resolve())
         name = ""
         mode = "rw"
         workdir = ""
+        mount_path = ""
+        overlay_dir = ""
         i = 1
         while i < len(rest):
             tok = rest[i]
@@ -192,13 +281,26 @@ def _cmd_profile(explicit_profile: str | None, args: list[str]) -> int:
                 name = rest[i + 1]; i += 2
             elif tok == "--workdir" and i + 1 < len(rest):
                 workdir = rest[i + 1]; i += 2
+            elif tok == "--mount-path" and i + 1 < len(rest):
+                mount_path = rest[i + 1]; i += 2
+            elif tok == "--overlay-dir" and i + 1 < len(rest):
+                overlay_dir = rest[i + 1]; i += 2
             elif tok == "--ro":
                 mode = "ro"; i += 1
             elif tok == "--rw":
                 mode = "rw"; i += 1
             else:
                 return _die(f"unknown option: {tok}")
-        profile.repos.append(RepoConfig(path=path, name=name, mode=mode, workdir=workdir))
+        profile.repos.append(
+            RepoConfig(
+                path=path,
+                name=name,
+                mode=mode,
+                workdir=workdir,
+                mount_path=mount_path,
+                overlay_dir=overlay_dir,
+            )
+        )
         save_profile(profile)
         added = profile.repos[-1].resolved_name()
         print(f"Added repository '{added}' [{mode}] to profile '{profile.name}'.")
@@ -279,6 +381,7 @@ def _cmd_browser(
         prompt=" ".join(prompt_parts),
         repo_name=repo_name,
         compose_file=artifacts.compose_path,
+        force_squid=force_squid,
     )
 
 
@@ -354,10 +457,7 @@ def main(argv: list[str] | None = None) -> int:
                 delete_draft(profile.name)
             if get_active_profile() is None or not profile_exists(get_active_profile() or ""):
                 set_active_profile(profile.name)
-            print(f"Saved profile '{profile.name}' to {path}")
-            print("Next steps:")
-            print(f"  aivory -p {profile.name} build")
-            print(f"  aivory -p {profile.name} doctor")
+            print(format_post_config_guide(profile, path, updated=False))
             return 0
 
         if cmd == "config":
@@ -390,11 +490,55 @@ def main(argv: list[str] | None = None) -> int:
                 return 1
             path = save_profile(updated)
             delete_draft(draft_key)
-            print(f"Updated profile '{updated.name}' at {path}")
+            print(format_post_config_guide(updated, path, updated=True))
             return 0
 
         if cmd == "profile":
             return _cmd_profile(explicit_profile, rest)
+
+        if cmd == "ssh-keygen":
+            out_path: str | None = None
+            passphrase = False
+            force = False
+            prof_arg: str | None = explicit_profile
+            i = 0
+            while i < len(rest):
+                tok = rest[i]
+                if tok == "--out" and i + 1 < len(rest):
+                    out_path = rest[i + 1]; i += 2
+                elif tok == "--passphrase":
+                    passphrase = True; i += 1
+                elif tok == "--force":
+                    force = True; i += 1
+                elif tok.startswith("-"):
+                    return _die(f"ssh-keygen: unknown option {tok}")
+                else:
+                    prof_arg = tok; i += 1
+            target_name = prof_arg or get_active_profile() or "default"
+            dest = (
+                Path(out_path).expanduser()
+                if out_path
+                else config_dir() / "ssh" / f"{target_name}_ed25519"
+            )
+            priv_p, pub_p = generate_ssh_keypair(
+                dest,
+                comment=f"aivory-{target_name}",
+                passphrase=passphrase,
+                force=force,
+            )
+            pub_text = pub_p.read_text(encoding="utf-8").strip()
+            print(f"Generated dedicated SSH keypair:")
+            print(f"  private key : {priv_p}")
+            print(f"  public key  : {pub_p}")
+            print("")
+            print("Public key (add to server ~/.ssh/authorized_keys with restricted permissions):")
+            print(f"  {pub_text}")
+            print("")
+            print("Enable in your profile with `aivory config` (Tab 8. SSH Access) or in TOML:")
+            print("  [ssh]")
+            print("  enabled = true")
+            print(f'  key_path = "{priv_p}"')
+            return 0
 
         # Commands below operate on a resolved profile.
         profile, sdir = _resolve_profile(explicit_profile)
@@ -491,6 +635,7 @@ def main(argv: list[str] | None = None) -> int:
                 "shell",
                 repo_name=explicit_repo,
                 compose_file=artifacts.compose_path,
+                force_squid=force_squid,
             )
 
         if cmd == "login":
@@ -514,6 +659,7 @@ def main(argv: list[str] | None = None) -> int:
                 "login",
                 repo_name=explicit_repo,
                 compose_file=artifacts.compose_path,
+                force_squid=force_squid,
             )
 
         if cmd == "run":
@@ -542,6 +688,7 @@ def main(argv: list[str] | None = None) -> int:
                 r_args,
                 repo_name=explicit_repo,
                 compose_file=artifacts.compose_path,
+                force_squid=force_squid,
             )
 
         if cmd in AGENTS:
@@ -567,6 +714,7 @@ def main(argv: list[str] | None = None) -> int:
                 rest,
                 repo_name=explicit_repo,
                 compose_file=artifacts.compose_path,
+                force_squid=force_squid,
             )
 
         # Bare `aivory [args...]` runs default agent.
@@ -591,6 +739,7 @@ def main(argv: list[str] | None = None) -> int:
             args,
             repo_name=explicit_repo,
             compose_file=artifacts.compose_path,
+            force_squid=force_squid,
         )
 
     except (AivoryRuntimeError, ValidationError, FileNotFoundError, RuntimeError, ValueError) as exc:

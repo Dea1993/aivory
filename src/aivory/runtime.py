@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
@@ -15,6 +16,7 @@ from .catalog import AGENTS, SERVICES
 from .generator import ASSETS_DIR, GeneratedArtifacts, generate_all
 from .masks import MaskReport, check_created_readonly_paths, generate_masks
 from .schema import Profile
+from .ssh import parse_ssh_config_hosts, resolve_ssh_allowed_targets, validate_ssh_key_file
 
 STATEFUL_DB_SERVICES = ("postgres", "mariadb", "mysql", "mongodb", "minio")
 ANSI_STRIP_RE = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?|\x1b\[[0-9;?]*[A-Za-ln-z]|\x1b[^[]")
@@ -116,7 +118,7 @@ def resolve_workdir(
         for repo in profile.repos:
             rname = repo.resolved_name()
             if rname == repo_name:
-                base = f"/workspace/{rname}"
+                base = repo.resolved_mount_path()
                 return f"{base}/{repo.workdir.strip('/')}" if repo.workdir else base
         avail = ", ".join(r.resolved_name() for r in profile.repos)
         raise AivoryRuntimeError(
@@ -127,14 +129,14 @@ def resolve_workdir(
         host_root = Path(repo.path).expanduser().resolve()
         try:
             rel = cur.relative_to(host_root)
-            base = f"/workspace/{repo.resolved_name()}"
+            base = repo.resolved_mount_path()
             rel_posix = rel.as_posix()
             return base if rel_posix == "." else f"{base}/{rel_posix}"
         except ValueError:
             continue
     if len(profile.repos) == 1:
         r0 = profile.repos[0]
-        base = f"/workspace/{r0.resolved_name()}"
+        base = r0.resolved_mount_path()
         return f"{base}/{r0.workdir.strip('/')}" if r0.workdir else base
     return "/workspace"
 
@@ -310,6 +312,125 @@ class ClipboardBridge:
         self.container_sock = None
 
 
+class SshBridge:
+    """Host-side isolated ssh-agent and allowlisted SSH tunnel lifecycle manager."""
+
+    def __init__(self, profile: Profile, sdir: Path) -> None:
+        self.profile = profile
+        self.sdir = sdir
+        self._agent_proc: subprocess.Popen[bytes] | None = None
+        self._agent_sock: Path | None = None
+        self._tunnel_proc: subprocess.Popen[bytes] | None = None
+        self._tunnel_sock: Path | None = None
+        self._allowlist_file: Path | None = None
+
+    def __enter__(self) -> dict[str, str]:
+        if not self.profile.ssh.enabled:
+            return {}
+        ssh_dir = self.sdir / "ssh"
+        ssh_dir.mkdir(parents=True, exist_ok=True)
+        os.chmod(ssh_dir, 0o700)
+
+        env_out: dict[str, str] = {}
+        try:
+            if self.profile.ssh.mode == "agent":
+                if not shutil.which("ssh-agent") or not shutil.which("ssh-add"):
+                    raise AivoryRuntimeError("openssh-client (ssh-agent / ssh-add) is not installed on the host.")
+                key_p = Path(self.profile.ssh.key_path).expanduser().resolve()
+                try:
+                    validate_ssh_key_file(key_p, require_strict_perms=True)
+                except RuntimeError as exc:
+                    raise AivoryRuntimeError(str(exc)) from exc
+
+                agent_sock = ssh_dir / f"agent-{os.getpid()}.sock"
+                try:
+                    agent_sock.unlink()
+                except FileNotFoundError:
+                    pass
+                clean_env = dict(os.environ)
+                clean_env.pop("SSH_AUTH_SOCK", None)
+                clean_env.pop("SSH_AGENT_PID", None)
+                self._agent_sock = agent_sock
+                self._agent_proc = subprocess.Popen(
+                    ["ssh-agent", "-D", "-a", str(agent_sock)],
+                    env=clean_env,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                for _ in range(30):
+                    if agent_sock.exists():
+                        break
+                    time.sleep(0.1)
+                if not agent_sock.exists():
+                    raise AivoryRuntimeError("Could not start isolated host ssh-agent.")
+
+                add_env = {**clean_env, "SSH_AUTH_SOCK": str(agent_sock)}
+                add_proc = subprocess.run(["ssh-add", str(key_p)], env=add_env, check=False)
+                if add_proc.returncode != 0:
+                    raise AivoryRuntimeError(f"ssh-add failed for {key_p}")
+                env_out["SSH_AUTH_SOCK"] = f"/var/lib/aivory-ssh/{agent_sock.name}"
+
+            if not self.profile.network.internet_access and self.profile.ssh.allowed_hosts:
+                bridge_script = ASSETS_DIR / "ssh_tunnel_bridge.py"
+                if bridge_script.is_file() and shutil.which("python3"):
+                    _aliases, alias_map = parse_ssh_config_hosts(
+                        self.profile.ssh.config_path,
+                        self.profile.ssh.config_d_dir,
+                    )
+                    targets = resolve_ssh_allowed_targets(self.profile.ssh.allowed_hosts, alias_map)
+                    allow_path = ssh_dir / f"allowlist-{os.getpid()}.json"
+                    allow_path.write_text(
+                        json.dumps([[h, p] for h, p in targets]) + "\n",
+                        encoding="utf-8",
+                    )
+                    os.chmod(allow_path, 0o600)
+                    self._allowlist_file = allow_path
+
+                    tunnel_sock = ssh_dir / f"tunnel-{os.getpid()}.sock"
+                    try:
+                        tunnel_sock.unlink()
+                    except FileNotFoundError:
+                        pass
+                    self._tunnel_sock = tunnel_sock
+                    self._tunnel_proc = subprocess.Popen(
+                        ["python3", "-I", str(bridge_script), str(tunnel_sock), str(allow_path)],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                    )
+                    for _ in range(30):
+                        if tunnel_sock.exists():
+                            break
+                        time.sleep(0.1)
+                    if not tunnel_sock.exists():
+                        raise AivoryRuntimeError("Could not start host SSH tunnel bridge.")
+                    env_out["AIVORY_SSH_TUNNEL_SOCK"] = f"/var/lib/aivory-ssh/{tunnel_sock.name}"
+        except Exception:
+            self.__exit__(None, None, None)
+            raise
+
+        return env_out
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        for proc_attr in ("_agent_proc", "_tunnel_proc"):
+            proc = getattr(self, proc_attr)
+            if proc is not None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+                setattr(self, proc_attr, None)
+        for path_attr in ("_agent_sock", "_tunnel_sock", "_allowlist_file"):
+            p = getattr(self, path_attr)
+            if p is not None:
+                try:
+                    p.unlink()
+                except FileNotFoundError:
+                    pass
+                setattr(self, path_attr, None)
+
+
 def run_in_container(
     profile: Profile,
     sdir: Path,
@@ -322,6 +443,7 @@ def run_in_container(
     cwd: Path | None = None,
     repo_name: str | None = None,
     compose_file: Path | None = None,
+    force_squid: bool = False,
 ) -> int:
     interactive = sys.stdin.isatty() and sys.stdout.isatty()
     tflag = [] if interactive else ["-T"]
@@ -330,9 +452,12 @@ def run_in_container(
         for k, v in extra_env.items():
             env_flags.extend(["-e", f"{k}={v}"])
 
-    with ClipboardBridge(profile, sdir, interactive, mode) as clip_sock:
+    eff_profile = profile.with_squid_override() if (force_squid and profile.network.internet_access) else profile
+    with ClipboardBridge(profile, sdir, interactive, mode) as clip_sock, SshBridge(eff_profile, sdir) as ssh_env:
         if clip_sock:
             env_flags.extend(["-e", f"AIVORY_CLIPBOARD_SOCK={clip_sock}"])
+        for k, v in ssh_env.items():
+            env_flags.extend(["-e", f"{k}={v}"])
         wdir = resolve_workdir(profile, cwd=cwd, repo_name=repo_name)
         cmd = compose_cmd(
             sdir,
@@ -369,6 +494,7 @@ def run_browser(
     prompt: str = "",
     repo_name: str | None = None,
     compose_file: Path | None = None,
+    force_squid: bool = False,
 ) -> int:
     if not profile.features.browser_live:
         raise AivoryRuntimeError(
@@ -422,6 +548,7 @@ def run_browser(
             extra_env=extra_env,
             repo_name=repo_name,
             compose_file=compose_file,
+            force_squid=force_squid,
         )
     finally:
         subprocess.run(
@@ -522,6 +649,7 @@ def run_doctor(
     agents = [agent] if agent else profile.enabled_agents()
     _, artifacts = prepare(profile, sdir, scan_keys=True, force_squid=force_squid)
     ensure_image(profile, sdir, provider, artifacts)
+    eff_profile = profile.with_squid_override() if (force_squid and profile.network.internet_access) else profile
     rc = 0
     for aid in agents:
         start_services(
@@ -532,19 +660,24 @@ def run_doctor(
             force_squid=force_squid,
             compose_file=artifacts.compose_path,
         )
-        cmd = compose_cmd(
-            sdir,
-            provider,
-            "run",
-            "--rm",
-            "-T",
-            aid,
-            "doctor",
-            compose_file=artifacts.compose_path,
-        )
-        proc = subprocess.run(cmd, env=_compose_env(), check=False)
-        if proc.returncode != 0:
-            rc = 1
+        with SshBridge(eff_profile, sdir) as ssh_env:
+            env_flags: list[str] = []
+            for k, v in ssh_env.items():
+                env_flags.extend(["-e", f"{k}={v}"])
+            cmd = compose_cmd(
+                sdir,
+                provider,
+                "run",
+                "--rm",
+                "-T",
+                *env_flags,
+                aid,
+                "doctor",
+                compose_file=artifacts.compose_path,
+            )
+            proc = subprocess.run(cmd, env=_compose_env(), check=False)
+            if proc.returncode != 0:
+                rc = 1
         print()
     return rc
 
@@ -657,7 +790,16 @@ def show_status(
     ]
     for r in profile.repos:
         wd = f" (workdir: {r.workdir})" if r.workdir else ""
-        lines.append(f"  - {r.resolved_name()} [{r.mode}] -> {r.path}{wd}")
+        mp = f" -> container:{r.resolved_mount_path()}" if r.mount_path else ""
+        ov = f" (overlay: {r.overlay_dir})" if r.overlay_dir else ""
+        lines.append(f"  - {r.resolved_name()} [{r.mode}] -> {r.path}{mp}{wd}{ov}")
+    if profile.mounts:
+        lines.append("extra mounts  :")
+        for m in profile.mounts:
+            desc = f" ({m.description})" if m.description else ""
+            lines.append(f"  - {m.source} -> {m.resolved_target()} [{m.mode}]{desc}")
+    if profile.env:
+        lines.append(f"custom env    : {', '.join(sorted(profile.env))}")
     net_desc = (
         "direct internet (--squid to restrict)"
         if profile.network.internet_access
@@ -669,6 +811,11 @@ def show_status(
         if profile.sandbox.enabled
         else "disabled (Podman only)"
     )
+    ssh_desc = (
+        f"enabled (mode: {profile.ssh.mode}, key: {profile.ssh.key_path or '-'})"
+        if profile.ssh.enabled
+        else "disabled"
+    )
     lines.extend([
         f"toolchains    : {', '.join(profile.effective_toolchains())}",
         f"sidecars      : {', '.join(profile.enabled_services()) or 'none'}",
@@ -676,6 +823,7 @@ def show_status(
         f"git mode      : {profile.effective_git_mode()}",
         f"network       : {net_desc}",
         f"inner sandbox : {sbx_desc}",
+        f"ssh           : {ssh_desc}",
         f"browser live  : {'enabled' if profile.features.browser_live else 'disabled'}",
         f"state dir     : {sdir}",
         f"secret masks  : {len(report.dirs_masked)} dirs, {len(report.files_masked)} files, {len(report.readonly_paths)} readonly",
@@ -716,4 +864,12 @@ def down(sdir: Path, provider: str) -> int:
                 sock.unlink()
             except OSError:
                 pass
+    ssh_dir = sdir / "ssh"
+    if ssh_dir.is_dir():
+        for pat in ("agent-*.sock", "tunnel-*.sock", "allowlist-*.json"):
+            for f in ssh_dir.glob(pat):
+                try:
+                    f.unlink()
+                except OSError:
+                    pass
     return rc

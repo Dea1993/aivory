@@ -11,6 +11,40 @@ if [ -z "$git_mode" ]; then
   if [ "${AIVORY_SESSION_GIT:-1}" = "1" ]; then git_mode="session"; else git_mode="none"; fi
 fi
 
+resolve_repo_from_dir() {
+  local abs_d=$1
+  local gen_dir="${AIVORY_GEN_DIR:-/etc/aivory/generated}"
+  if [ -f "$gen_dir/repos.tsv" ]; then
+    local best_name="" best_path="" best_len=0
+    while IFS=$'\t' read -r rname _rmode rpath; do
+      [ -n "${rname:-}" ] && [ -n "${rpath:-}" ] || continue
+      rpath="${rpath%/}"
+      if [ "$abs_d" = "$rpath" ] || [[ "$abs_d/" == "$rpath/"* ]]; then
+        if [ "${#rpath}" -gt "$best_len" ]; then
+          best_len=${#rpath}
+          best_name="$rname"
+          best_path="$rpath"
+        fi
+      fi
+    done < "$gen_dir/repos.tsv"
+    if [ -n "$best_name" ]; then
+      printf '%s\t%s\n' "$best_name" "$best_path"
+      return 0
+    fi
+  fi
+  case "$abs_d/" in
+    "$ws_root"/*)
+      local rel="${abs_d#"$ws_root"/}"
+      local cand="${rel%%/*}"
+      if [ -n "$cand" ] && [ "$cand" != "$abs_d" ]; then
+        printf '%s\t%s\n' "$cand" "$ws_root/$cand"
+        return 0
+      fi
+      ;;
+  esac
+  return 1
+}
+
 case "$git_mode" in
   none)
     echo "aivory: git is disabled in this profile (git_mode=none)" >&2
@@ -64,15 +98,9 @@ case "$git_mode" in
     ws_root=$(realpath -m "${AIVORY_WORKSPACE:-/workspace}")
     abs_dir=$(realpath -m "$target_dir")
     repo_name=""
-    case "$abs_dir/" in
-      "$ws_root"/*)
-        rel="${abs_dir#"$ws_root"/}"
-        cand="${rel%%/*}"
-        if [ -n "$cand" ] && [ "$cand" != "$abs_dir" ]; then
-          repo_name="$cand"
-        fi
-        ;;
-    esac
+    if resolved=$(resolve_repo_from_dir "$abs_dir"); then
+      repo_name="${resolved%%$'\t'*}"
+    fi
     if [ -z "$repo_name" ]; then
       echo "aivory: not inside a mounted repository under $ws_root (git_mode=log-only)" >&2
       exit 1
@@ -250,15 +278,13 @@ ws_root=$(realpath -m "${AIVORY_WORKSPACE:-/workspace}")
 abs_dir=$(realpath -m "$target_dir")
 sg_root="${AIVORY_SESSION_GIT_ROOT:-$HOME/session-git}"
 
-case "$abs_dir/" in
-  "$ws_root"/*)
-    rel="${abs_dir#"$ws_root"/}"
-    repo_name="${rel%%/*}"
-    if [ -n "$repo_name" ] && [ "$repo_name" != "$abs_dir" ] && [ -f "$sg_root/$repo_name/HEAD" ]; then
-      export GIT_DIR="$sg_root/$repo_name"
-      export GIT_WORK_TREE="$ws_root/$repo_name"
-    fi
-    ;;
-esac
+if resolved=$(resolve_repo_from_dir "$abs_dir"); then
+  repo_name="${resolved%%$'\t'*}"
+  repo_root="${resolved#*$'\t'}"
+  if [ -n "$repo_name" ] && [ -f "$sg_root/$repo_name/HEAD" ]; then
+    export GIT_DIR="$sg_root/$repo_name"
+    export GIT_WORK_TREE="$repo_root"
+  fi
+fi
 
 exec "$REAL_GIT" "$@"

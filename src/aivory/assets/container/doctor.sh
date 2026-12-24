@@ -59,23 +59,50 @@ done < "$MASKS"
 if [ "$rofail" -eq 0 ]; then ok "agent settings, hooks and readonly paths are non-writable ($ron paths)"
 else bad "agent settings, hooks and readonly paths are non-writable"; fi
 
-expected_repos=""
-for entry in ${AIVORY_REPOS:-}; do
-  expected_repos+="${entry%%:*} "
-done
-expected_sorted=$(printf '%s\n' $expected_repos | sort | tr '\n' ' ')
+repo_entries() {
+  if [ -f "$GEN/repos.tsv" ]; then
+    while IFS=$'\t' read -r rname rmode rpath; do
+      [ -n "${rname:-}" ] || continue
+      printf '%s\t%s\t%s\n' "$rname" "$rmode" "${rpath:-$WORKSPACE/$rname}"
+    done < "$GEN/repos.tsv"
+  else
+    for entry in ${AIVORY_REPOS:-}; do
+      rname="${entry%%:*}"
+      rmode="${entry#*:}"
+      [ -n "$rname" ] || continue
+      printf '%s\t%s\t%s\n' "$rname" "$rmode" "$WORKSPACE/$rname"
+    done
+  fi
+}
+
+expected_ws_entries=""
+while IFS=$'\t' read -r rname _rmode rpath; do
+  case "$rpath/" in
+    "$WORKSPACE"/*)
+      rel="${rpath#"$WORKSPACE"/}"
+      expected_ws_entries+="${rel%%/*} " ;;
+  esac
+done < <(repo_entries)
+if [ -f "$GEN/mounts.tsv" ]; then
+  while IFS=$'\t' read -r mtarget _mmode; do
+    [ -n "${mtarget:-}" ] || continue
+    case "$mtarget/" in
+      "$WORKSPACE"/*)
+        rel="${mtarget#"$WORKSPACE"/}"
+        expected_ws_entries+="${rel%%/*} " ;;
+    esac
+  done < "$GEN/mounts.tsv"
+fi
+expected_sorted=$(printf '%s\n' $expected_ws_entries | grep -v '^$' | sort -u | tr '\n' ' ')
 actual_sorted=$(ls -A "$WORKSPACE" 2>/dev/null | sort | tr '\n' ' ')
-check "only configured repositories are mounted in $WORKSPACE" test "$actual_sorted" = "$expected_sorted"
+check "only configured repositories/mounts are present in $WORKSPACE" test "$actual_sorted" = "$expected_sorted"
 
 git_mode="${AIVORY_GIT_MODE:-}"
 if [ -z "$git_mode" ]; then
   if [ "${AIVORY_SESSION_GIT:-1}" = "1" ]; then git_mode="session"; else git_mode="none"; fi
 fi
 
-for entry in ${AIVORY_REPOS:-}; do
-  rname="${entry%%:*}"
-  rmode="${entry#*:}"
-  rpath="$WORKSPACE/$rname"
+while IFS=$'\t' read -r rname rmode rpath; do
   case "$git_mode" in
     session)
       check "[$rname] real git history is not visible" test -z "$(ls -A "$rpath/.git" 2>/dev/null)" ;;
@@ -119,7 +146,7 @@ for entry in ${AIVORY_REPOS:-}; do
   else
     refuse "[$rname] is read-only" touch "$rpath/.aivory_doctor_ro_$$"
   fi
-done
+done < <(repo_entries)
 
 if [ "${AIVORY_PERSISTENT_MEMORY:-1}" = "1" ]; then
   case "$agent" in
@@ -150,7 +177,16 @@ assert call("write_file", {"Path": "/home/agent/.gemini/config/rules/test.md"}) 
   esac
 fi
 
-leak=$(find "$WORKSPACE" -xdev -name node_modules -prune -o -type f \
+find_prune=(-name node_modules -prune)
+if [ -f "$GEN/mounts.tsv" ]; then
+  while IFS=$'\t' read -r mtarget _mmode; do
+    [ -n "${mtarget:-}" ] || continue
+    case "$mtarget/" in
+      "$WORKSPACE"/*) find_prune+=(-o -path "$mtarget" -prune) ;;
+    esac
+  done < "$GEN/mounts.tsv"
+fi
+leak=$(find "$WORKSPACE" -xdev \( "${find_prune[@]}" \) -o -type f \
          \( -iname '*.pem' -o -iname '*.pfx' -o -iname '*.p12' -o -iname '*.key' -o -iname '.env' -o -iname '.env.*' \) \
          -size +0 -print -quit 2>/dev/null)
 if [ -z "$leak" ]; then ok "no key / certificate / .env file with content is visible"
@@ -285,6 +321,29 @@ const { chromium } = require("playwright");
 else
   echo "Browser for UI tests"
   note "disabled (browser_live is off in profile)"
+fi
+
+if [ "${AIVORY_SSH_ENABLED:-0}" = "1" ]; then
+  echo "SSH"
+  check "ssh client is installed" ssh -V
+  check "$HOME/.ssh/config exists with 0600 permissions" \
+    bash -c 'test -f "$HOME/.ssh/config" && test "$(stat -c %a "$HOME/.ssh/config")" = "600"'
+  if [ "${AIVORY_SSH_MODE:-agent}" = "agent" ]; then
+    check "isolated ssh-agent socket is active" \
+      bash -c 'test -n "${SSH_AUTH_SOCK:-}" && test -S "$SSH_AUTH_SOCK"'
+    check "ssh-agent has the dedicated agent key loaded" ssh-add -l
+    refuse "private key file is not mounted in agent mode" test -e /etc/aivory/ssh/id_agent
+  else
+    check "dedicated SSH private key is mounted read-only" \
+      bash -c 'test -s /etc/aivory/ssh/id_agent && ! test -w /etc/aivory/ssh/id_agent'
+  fi
+  if [ -n "${AIVORY_SSH_TUNNEL_SOCK:-}" ]; then
+    check "SSH tunnel bridge socket is active" test -S "$AIVORY_SSH_TUNNEL_SOCK"
+    refuse "SSH tunnel refuses disallowed host (example.com:22)" \
+      python3 /opt/aivory/container/tools/ssh_tunnel_client.py example.com 22
+  elif [ "${AIVORY_INTERNET_ACCESS:-0}" = "0" ]; then
+    note "direct internet is off and no ssh.allowed_hosts tunnel is configured (SSH cannot reach external hosts)"
+  fi
 fi
 
 echo
