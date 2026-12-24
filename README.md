@@ -93,4 +93,5 @@ aivory update                                    update base images and agent CL
 aivory proxy-log [agent]                         inspect Squid proxy logs
 aivory db-reset [service]                        reset sandbox DB volume
 aivory down                                      stop proxies and sidecars
+aivory uninstall [--yes] [--dry-run]             remove all containers, volumes, images, config, state, and install
 ```

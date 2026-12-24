@@ -43,6 +43,7 @@ from .runtime import (
 )
 from .schema import Profile, RepoConfig, ValidationError, parse_service_mount
 from .ssh import generate_ssh_keypair
+from .uninstall import discover_uninstall_targets, execute_uninstall, format_uninstall_plan
 from .wizard import available_commands_for_profile, run_wizard
 
 CLI_SERVICE_MAP = {
@@ -133,6 +134,7 @@ def _print_help(explicit_profile: str | None) -> int:
         "  proxy-log [agent]              Inspect egress proxy logs",
         "  db-reset [service]             Reset sandbox DB volume",
         "  down                           Stop proxies and sidecars",
+        "  uninstall [--yes] [--dry-run]  Remove all aivory containers, volumes, images, config, state, and CLI install",
         "  --version                      Print version",
     ]
     try:
@@ -322,6 +324,89 @@ def _cmd_profile(explicit_profile: str | None, args: list[str]) -> int:
     return _die(f"unknown profile subcommand: {sub}")
 
 
+def _cmd_uninstall(
+    rest: list[str],
+    *,
+    explicit_profile: str | None,
+    explicit_repo: str | None,
+    force_squid: bool,
+) -> int:
+    if explicit_profile or explicit_repo or force_squid:
+        return _die(
+            "uninstall removes all aivory data globally; do not pass -p/--profile, -r/--repo, or --squid "
+            "(use `aivory profile delete <name>` to remove one profile)."
+        )
+
+    assume_yes = False
+    dry_run = False
+    for tok in rest:
+        if tok in ("-h", "--help"):
+            print(
+                "Usage: aivory uninstall [--yes|-y] [--dry-run]\n\n"
+                "Remove all aivory Podman containers, pods, volumes, networks, built images,\n"
+                "state (~/.local/state/aivory), configuration (~/.config/aivory),\n"
+                "CLI launcher symlink, and .venv installation.\n\n"
+                "Options:\n"
+                "  -y, --yes   Skip confirmation prompt\n"
+                "  --dry-run   Show what would be removed without deleting anything"
+            )
+            return 0
+        if tok in ("-y", "--yes"):
+            assume_yes = True
+        elif tok == "--dry-run":
+            dry_run = True
+        else:
+            return _die(f"uninstall: unknown option {tok}")
+
+    ensure_not_root()
+    plan = discover_uninstall_targets()
+    if plan.is_empty():
+        for w in plan.podman_warnings:
+            print(f"aivory: {w}", file=sys.stderr)
+        print("Nothing to uninstall.")
+        return 0
+
+    print(format_uninstall_plan(plan, dry_run=dry_run))
+    if dry_run:
+        return 0
+
+    if not assume_yes:
+        if not sys.stdin.isatty():
+            return _die(
+                "refusing to uninstall in non-interactive mode without --yes (or pass --dry-run to preview)."
+            )
+        try:
+            answer = input("Remove all of the above? [y/N] ").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            print("\nAborted.")
+            return 1
+        if answer not in ("y", "yes"):
+            print("Aborted.")
+            return 1
+
+    result = execute_uninstall(plan)
+    for item in result.removed:
+        print(f"  {item}")
+    for err in result.errors:
+        print(f"aivory: {err}", file=sys.stderr)
+
+    if plan.source_dir is not None:
+        print(
+            f"\nSource directory was not removed. To delete it too:\n  rm -rf {plan.source_dir}"
+        )
+    elif plan.venv_dir is None:
+        print(
+            "\nNote: if aivory was installed via pip/pipx in an external environment, "
+            "remove it with your package manager (e.g. `pip uninstall aivory`)."
+        )
+
+    if result.errors:
+        print("Uninstall completed with errors.", file=sys.stderr)
+        return 1
+    print("aivory has been uninstalled.")
+    return 0
+
+
 def _cmd_browser(
     profile: Profile,
     sdir: Path,
@@ -495,6 +580,14 @@ def main(argv: list[str] | None = None) -> int:
 
         if cmd == "profile":
             return _cmd_profile(explicit_profile, rest)
+
+        if cmd == "uninstall":
+            return _cmd_uninstall(
+                rest,
+                explicit_profile=explicit_profile,
+                explicit_repo=explicit_repo,
+                force_squid=force_squid,
+            )
 
         if cmd == "ssh-keygen":
             out_path: str | None = None
