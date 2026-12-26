@@ -43,6 +43,8 @@ All generated runtime artifacts live here — **nothing is ever written into you
 | `image.fingerprint` | Hash used to decide whether `aivory build` needs to rebuild the image |
 | `agents.stamp` | Timestamp bumped by `aivory update` to force refreshing agent CLI layers |
 
+Shared host-level Strata runtime files live directly under `~/.local/state/aivory/`: `strata.log` (live launcher/server output), `strata.pid` (while a foreground launcher stays alive), and `strata-plan-cache.json` (24-hour cache of `strata launch --plan --output json` results).
+
 ### Profile selection
 
 Commands resolve the target profile in order:
@@ -69,7 +71,7 @@ Some profile fields are intentionally kept out of the wizard UI and can be edite
 - **`[[mounts]]`**: agnostic extra host mounts (`source`, `target`, `mode = "ro"|"rw"`, optional `apply_masks`, optional `description`). Directory mounts are secret-masked automatically unless `apply_masks = false`. Single-file mounts default to `apply_masks = false` and can intentionally overlay a file inside a repo/directory without colliding with masks.
 - **`[env]`**: non-secret custom environment variables injected into the agent container (protected keys like `HOME`, `PATH`, `HTTP_PROXY`, `SSH_AUTH_SOCK`, `AIVORY_*`, and provider API keys are rejected).
 - **`[ssh]`**: dedicated agent SSH identity (`enabled`, `mode = "agent"|"mount"`, `key_path`, `config_path`, `config_d_dir`, `known_hosts_path`, `strict_host_key_checking = "accept-new"|"yes"`, `allowed_hosts`).
-- **`[strata]`**: host-side [Strata](https://github.com/Niko1221/Strata) local inference settings (`enabled`, `port = 8080`, `family`, `model`, `context = "32k"`, `auto_start = true`, `extra_args = []`). Used when launching with `aivory <agent> --strata` (supported agents: `opencode`, `claude`, `codex`).
+- **`[strata]`**: host-side [Strata](https://github.com/Niko1221/Strata) local inference settings (`enabled`, `port = 8080`, `preset = ""`, `family`, `model`, `context = "32k"`, `auto_start = true`, `extra_args = []`). Used when launching with `aivory <agent> --strata` (supported agents: `opencode`, `claude`, `codex`).
 - **`image` / `proxy_image`**: override the sandbox image tag or Squid proxy image (`docker.io/ubuntu/squid:latest`).
 - **`agents.<id>.version` / `agents.<id>.effort`**: pin a specific agent CLI version or initial reasoning effort.
 - **`toolchain.pip_requirements` / `toolchain.pip_extra_args`**: host paths to `requirements.txt` files staged into the build context and installed into `/opt/venv` (with optional `pip` flags like `["--no-binary", "lxml,xmlsec"]`); editing a `requirements.txt` file automatically updates `image.fingerprint` and triggers a rebuild.
@@ -129,6 +131,7 @@ Each agent receives dynamically generated policies tailored to your `[sandbox]` 
 - **Claude Code** (`generated/claude/settings.json` + `guard.py`): `sandbox.enabled`, `failIfUnavailable`, `autoAllowBashIfSandboxed`, `allowUnsandboxedCommands`, `excludedCommands` (commands allowed to bypass nested `bwrap` and run directly in Podman), `network`, and `filesystem.{allowWrite,denyRead}`.
 - **Codex** (`generated/codex/config.toml` + dynamically generated `requirements.toml`): switches between `default_permissions = "aivory"` (with `[permissions.aivory.filesystem]` and optional `[permissions.aivory.network]`) when bubblewrap is enabled, or `sandbox_mode = "danger-full-access"` when disabled. Mandatory credential denies (`~/.codex/auth.json`, `~/.aivory`) are always emitted last so custom entries cannot override them.
 - **Antigravity CLI** (`generated/agy/settings.json` + `guard.py` + `--sandbox` flag): toggles `enableTerminalSandbox` and `--sandbox`, maps `auto_allow_bash` to `toolPermission`, applies `allow_write`/`deny_read`, and enforces `allow_unsandboxed_commands` on `BypassSandbox` calls.
+- **OpenCode** (`generated/opencode/opencode.json`): emits ordered `permissions` rules (evaluated last-match-wins: broad `read`/`write` allows on mounted repos/mounts first, secret `read` denies and protected config `write` denies last). Outer isolation relies on rootless Podman, read-only rootfs, and fail-closed secret masks.
 
 Run `aivory doctor [agent]` at any time to verify all active guarantees dynamically from inside the container.
 
@@ -201,10 +204,20 @@ aivory logs <target>   # follow output (ANSI escape codes stripped)
 
 `aivory` integrates with a native host [Strata](https://github.com/Niko1221/Strata) server using the same Unix-socket bridge pattern as the clipboard and SSH bridges:
 
-- **Security model**: Strata runs on the host (no GPU device passthrough into the rootless container). When you launch `aivory opencode --strata` (or `claude`/`codex`), `strata_bridge.py` opens a `0600` Unix socket under `state_dir/strata/` that forwards strictly to `127.0.0.1:<port>` on the host. Inside the container, `entrypoint.sh` maps that socket back to `127.0.0.1:<port>` via `socat`, skips Squid (`proxy-<agent>`), and unsets HTTP/HTTPS proxy env vars so the session stays fully offline on an `internal: true` network.
+- **Security model & agent routing**: Strata runs on the host (no GPU device passthrough into the rootless container). When you launch `aivory <agent> --strata` (supported: `opencode`, `claude`, `codex`; `agy` is rejected), `strata_bridge.py` opens a `0600` Unix socket under `state_dir/strata/` that forwards strictly to `127.0.0.1:<port>` on the host. Inside the container, `entrypoint.sh` maps that socket back to `127.0.0.1:<port>` via `socat`, skips Squid (`proxy-<agent>` unless `--squid` is also passed), and unsets HTTP/HTTPS proxy env vars when `internet_access = false`:
+  - **`opencode`**: writes `provider.strata` (`@ai-sdk/openai-compatible` pointing to `http://127.0.0.1:<port>/v1`) and sets `model = "strata/<loaded_model>"` in `~/.config/opencode/opencode.json` (with `OPENCODE_DISABLE_AUTOUPDATE=true`).
+  - **`claude`**: exports `ANTHROPIC_BASE_URL=http://127.0.0.1:<port>`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_API_KEY`, and `ANTHROPIC_MODEL`.
+  - **`codex`**: exports `OPENAI_BASE_URL=http://127.0.0.1:<port>/v1` and `OPENAI_API_KEY`.
 - **AMD hardware focus (`aivory strata`)**:
   - `gfx1100` / `gfx1101` / `gfx1102` (e.g., **Radeon RX 7800 XT**): supported discrete RDNA 3 VRAM + system RAM MoE offloading.
   - `gfx1150` (e.g., **Ryzen AI 7 PRO 360 / Strix Point APU**): experimental RDNA 3.5 APU target; `aivory` automatically passes `STRATA_EXPERIMENTAL_GFX1150=1` when launching Strata and recommends Linux kernel >= 6.10.
-  - `aivory strata setup` checks `/dev/kfd`, `/dev/dri/renderD*`, and `render`/`video` groups (printing the `sudo usermod` command if missing without ever invoking `sudo`), installs Strata as your user, and verifies `strata --version`.
-  - `aivory strata models` evaluates candidate families/quants using `strata launch --plan --output json` when available (with a VRAM/GTT + RAM heuristic fallback); `aivory strata use <family> <model>` saves your choice into the active profile's `[strata]` section.
-- **OpenCode offline config**: when `opencode` is installed in the image, `@ai-sdk/openai-compatible` is pre-baked alongside `@opencode/cli` so `aivory opencode --strata` works without internet access. Generated `opencode.json` enforces ordered `permissions` (denies emitted last) matching your mounted repos and secret masks.
+  - `aivory strata setup [--yes] [--dry-run]`: checks `/dev/kfd`, `/dev/dri/renderD*`, and `render`/`video` groups (printing the `sudo usermod` command if missing without ever invoking `sudo`), installs Strata as your user, and verifies `strata --version`.
+- **Model discovery & selection**:
+  - `aivory strata models [--family F] [--context C] [--refresh] [--no-plan]` queries `strata launch --plan --output json` in parallel across candidate builds and caches results for **24 hours** in `~/.local/state/aivory/strata-plan-cache.json` (pass `--refresh` to re-probe or `--no-plan` for instant offline estimates).
+  - Real `model_gb`, titles, warnings, and drafting info from Strata's `schema_version: 1` plan JSON are used to classify each build as `fits` (VRAM+RAM), `tight` (non-SSD warning or close budget), `ssd-stream` (SSD/Tier C warning or real `model_gb` exceeding physical VRAM+RAM / APU unified RAM), or `too-large`.
+  - Curated candidates include **Qwen4-35B-A3B MoE** (`qwen4-35b-a3b`: `Compact`, `Balanced`, `Ultra`, `GSQ-RCO-IQ3_S`) and **Qwen3.8-Flash-Next 125B MoE** (`qwen`, `unsloth`, `coder`, `swift`).
+  - Save a choice to the active profile with `aivory strata use <family> <model> [--context C] [--port P]`, `aivory strata use <model> [--context C]`, or `aivory strata use --preset <name>` (list Strata presets with `aivory strata presets`).
+- **Lifecycle & monitoring**:
+  - `aivory strata up|down|status`: starts/stops/inspects the host server (`strata launch --no-tui --yes --access local`, handling daemonizing `0`-exit launches). During startup, `aivory` streams live progress from `~/.local/state/aivory/strata.log` to `stderr` with an activity-aware 600s inactivity timeout (capped at 1800s).
+  - `aivory strata monitor [--web]`: opens Strata's terminal TUI monitor (`strata monitor --url http://127.0.0.1:<port>`) or launches the web dashboard in your browser (`--web`).
+- **OpenCode offline config & permissions**: when `opencode` is enabled, `@ai-sdk/openai-compatible` is pre-baked alongside `@opencode/cli` so `aivory opencode --strata` works without internet access. Generated `opencode.json` enforces ordered `permissions` (denies emitted last) matching your mounted repos and secret masks. The image creates `/home/agent/{.config,.cache,.local,.local/share,.local/state}/opencode` owned by uid `1000`, and `entrypoint.sh` falls back to `XDG_STATE_HOME`/`XDG_CACHE_HOME` under `~/.aivory/` for older volumes with root-owned parent dirs.

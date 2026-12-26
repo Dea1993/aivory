@@ -13,7 +13,7 @@ Each environment is defined by a **TOML profile** (`~/.config/aivory/profiles/<n
 - **Dedicated agent SSH identity (`[ssh]`)**: assign the agent its own keypair (`aivory ssh-keygen`) rather than exposing your personal `~/.ssh`, using an isolated host `ssh-agent` (default) or a read-only key mount, sanitized `ssh_config`/`config.d/`, and an optional allowlisted host SSH tunnel when `internet_access = false`.
 - **Configurable Git mode (`session` / `log-only` / `host-ro` / `host-rw` / `none`)**: by default real `.git` directories stay hidden and each `rw` repo gets an isolated single-commit `session-git` baseline; you can also provide a read-only commit-log snapshot with no diffs (`log-only`), expose real `.git` read-only (`host-ro`) or writable with protected `.git/hooks` (`host-rw`), or disable `git` entirely (`none`).
 - **Tamper-proof agent policies**: `AGENTS.md`, managed settings, and `guard.py` hooks are generated dynamically in `~/.local/state/aivory/<profile>/generated/` (never written into your repositories).
-- **Local inference via Strata (`--strata`)**: optionally connect `opencode`, `claude`, or `codex` to a native host [Strata](https://github.com/Niko1221/Strata) server through a locked-down Unix-socket bridge (`127.0.0.1:<port>` only, zero direct internet egress). Currently focused on AMD GPUs/APUs (`aivory strata setup|doctor|models|use|up|down|monitor|status`).
+- **Local inference via Strata (`--strata`)**: optionally connect `opencode`, `claude`, or `codex` to a native host [Strata](https://github.com/Niko1221/Strata) server through a locked-down Unix-socket bridge (`127.0.0.1:<port>` only, zero direct internet egress). Currently focused on AMD GPUs/APUs (`aivory strata setup|doctor|models|presets|use|up|down|monitor|status`).
 
 ## Requirements
 
@@ -21,6 +21,7 @@ Each environment is defined by a **TOML profile** (`~/.config/aivory/profiles/<n
 - **podman-compose** (or `docker-compose` v2)
 - **Python >= 3.11** (with `venv`)
 - Optional for `Ctrl+V` screenshot paste: `wl-clipboard` (Wayland) or `xclip` (X11)
+- Optional for local Strata inference (AMD GPUs/APUs): `amdgpu` driver, `/dev/kfd`, and user membership in `render` and `video` groups
 
 ## Installation
 
@@ -48,7 +49,7 @@ The installer creates/reuses `.venv`, installs `aivory` in editable mode (`pip i
 ## Documentation
 
 - [`docs/aivory_wizard.md`](docs/aivory_wizard.md) — detailed tab-by-tab guide to every option in `aivory init` and `aivory config`.
-- [`docs/aivory.md`](docs/aivory.md) — profiles, on-disk layout, advanced TOML options, security model, `--squid`, `session-git`, and persistence.
+- [`docs/aivory.md`](docs/aivory.md) — profiles, on-disk layout, advanced TOML options, security model, `--squid`, `--strata` local inference, `session-git`, and persistence.
 
 ## Quick Start
 
@@ -58,6 +59,19 @@ aivory init --fresh  # start over ignoring any saved draft
 aivory build         # build the minimal image for the selected agents/toolchains
 aivory doctor        # run the security self-test inside the container
 aivory               # launch the default agent
+```
+
+## Local Inference with Strata (AMD GPUs)
+
+Run `opencode`, `claude`, or `codex` offline against a native host [Strata](https://github.com/Niko1221/Strata) server via a locked-down Unix-socket bridge (no GPU passthrough into the container):
+
+```bash
+aivory strata setup                                    # check AMD GPU/KFD/groups & install Strata
+aivory strata models --context 128k                    # inspect models sized for your VRAM + RAM
+aivory strata use qwen4-35b-a3b Balanced --context 128k
+aivory doctor opencode --strata                        # verify container isolation + Strata bridge
+aivory opencode --strata                               # launch OpenCode against local Strata
+aivory strata monitor [--web]                          # live TUI monitor or browser dashboard
 ```
 
 ## Profiles & Multi-Repository Management
@@ -80,7 +94,7 @@ Generated artifacts (`Dockerfile`, `compose.yml`, `compose.masks.yml`, `generate
 ```bash
 aivory [-p <profile>] [-r <repo>] [--squid] [--strata] ...  select profile, starting repo, Squid override, or local Strata
 aivory [claude|codex|agy|opencode] [--strata] [args...]     start default or selected agent
-aivory strata setup|doctor|models|use|up|down|monitor|status  manage host Strata inference (AMD GPUs)
+aivory strata setup|doctor|models|presets|use|up|down|monitor|status  manage host Strata inference (AMD GPUs)
 aivory shell [agent] [--strata]                  interactive bash inside the sandbox
 aivory run [agent] [--strata] -- <cmd...>        run a command inside the sandbox
 aivory login [agent]                             log in / set API key

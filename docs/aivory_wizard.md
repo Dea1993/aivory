@@ -67,12 +67,12 @@ Use this tab to pass indispensable host files or directories that live **outside
 - **Local inference — Strata (AMD)**:
   - **Enable Strata local inference**: marks `[strata].enabled = true` in the profile (you can still pass `--strata` on any launch of `opencode`, `claude`, or `codex`).
   - **Auto-start Strata host server**: automatically starts Strata on the host when launching `aivory <agent> --strata` if `127.0.0.1:<port>` is not yet reachable.
-  - **Port / Family / Model / Context**: defaults to port `8080` and context `32k`. Use `aivory strata setup` and `aivory strata models` on the host to inspect AMD GPU readiness and pick a model matching your VRAM/GTT and RAM.
+  - **Port / Family / Model / Context**: defaults to port `8080` and context `32k` (e.g. family `qwen4-35b-a3b`, model `Balanced`, context `128k`). Use `aivory strata setup`, `aivory strata models --context 128k`, `aivory strata presets` / `use --preset`, and `aivory strata monitor [--web]` on the host to inspect AMD GPU readiness, select a model or Strata preset matching your VRAM/GTT and RAM, and monitor live usage.
 
 ### 4. Toolchain
 
 - **Toolchain presets**: select runtimes (`python`, `node`, `go`, `rust`, `php`, `java`), browser stack (`playwright`), or CLI tools (`pg-client`, `mariadb-client`, `redis-tools`, `build-essential`).
-  - Required implicit dependencies are added automatically (e.g., `node` is included whenever `claude`, `codex`, or `playwright` is enabled).
+  - Required implicit dependencies are added automatically (e.g., `node` is included whenever `claude`, `codex`, `opencode`, or `playwright` is enabled).
 - **Toolchain versions (optional)**: override versions for versionable toolchains (`python`, `node`, `go`, `rust`, `playwright`).
 - **Extra packages** (space- or comma-separated):
   - `extra_apt` — Debian packages installed via `apt-get`.
@@ -182,7 +182,7 @@ Assign a **dedicated SSH keypair** to the agent so it can connect to servers wit
 - **Default presets** (toggle individually or via **Select all presets** / **Deselect all**):
   - **Secret directories** (case-insensitive anywhere in mounted repos): `secrets`, `secret`, `.secrets`, `.secret`, `.aws`, `.ssh`, `.gnupg`, `.kube`, `.docker`, `.codex`.
   - **Secret file patterns**: `.env*`, `*.env`, `.envrc`, keys/certificates (`*.pem`, `*.key`, `*.p12`, `*.pfx`, `id_rsa*`, etc.), credential files (`.netrc`, `.npmrc`, `credentials*.json`, `*service-account*.json`, etc.), and DB dumps (`*.sql.gz`, `*.dump`, etc.).
-  - **Read-only protected paths** (for `rw` repos): agent/editor configs such as `.claude`, `.agents`, `.gemini`, `.cursor`, `.vscode`, `.idea`, `.githooks`, `.husky`, `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `.mcp.json`.
+  - **Read-only protected paths** (for `rw` repos): agent/editor configs such as `.claude`, `.agents`, `.gemini`, `.opencode`, `.cursor`, `.vscode`, `.idea`, `.githooks`, `.husky`, `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `opencode.json`, `.mcp.json`.
 - **Custom extra masks**: extra directory names, repo-relative directory paths (glob supported), file name patterns, and exact repo-relative file paths.
 
 ### 10. Summary
