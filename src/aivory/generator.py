@@ -336,6 +336,10 @@ def render_dockerfile(
     if "codex" in enabled_agents:
         xver = profile.agents["codex"].version or "latest"
         npm_agents.append(shlex.quote(f"@openai/codex@{xver}"))
+    if "opencode" in enabled_agents:
+        over = profile.agents["opencode"].version or "latest"
+        npm_agents.append(shlex.quote(f"@opencode/cli@{over}"))
+        npm_agents.append(shlex.quote("@ai-sdk/openai-compatible"))
 
     lines.append("")
     lines.append("ARG AGENTS_STAMP=0")
@@ -367,6 +371,10 @@ def render_dockerfile(
         "             /home/agent/.gemini /home/agent/.gemini/config \\",
         "             /home/agent/.gemini/config/rules /home/agent/.gemini/config/skills \\",
         "             /home/agent/.gemini/antigravity-cli /home/agent/.gemini/antigravity-cli/brain \\",
+        "             /home/agent/.config /home/agent/.config/opencode \\",
+        "             /home/agent/.cache /home/agent/.cache/opencode \\",
+        "             /home/agent/.local /home/agent/.local/share /home/agent/.local/share/opencode \\",
+        "             /home/agent/.local/state /home/agent/.local/state/opencode \\",
         " && install -d -m 0700 -o 1000 -g 1000 /home/agent/.ssh",
         "",
         "USER agent",
@@ -657,6 +665,7 @@ def render_compose(
             lines.append(f"      - {_yq(f'{state_str}/browser/{agent_id}:/var/lib/aivory-browser')}")
         if profile.features.clipboard_images:
             lines.append(f"      - {_yq(f'{state_str}/clipboard:/var/lib/aivory-clipboard:ro')}")
+        lines.append(f"      - {_yq(f'{state_str}/strata:/var/lib/aivory-strata:ro')}")
         if profile.ssh.enabled:
             lines.append(f"      - {_yq(f'{state_str}/ssh:/var/lib/aivory-ssh:ro')}")
             if profile.ssh.mode == "mount" and profile.ssh.key_path.strip():
@@ -673,6 +682,8 @@ def render_compose(
                 lines.append(f"      - {_yq(f'{state_str}/memory/agy/rules:/home/agent/.gemini/config/rules')}")
                 lines.append(f"      - {_yq(f'{state_str}/memory/agy/skills:/home/agent/.gemini/config/skills')}")
                 lines.append(f"      - {_yq(f'{state_str}/memory/agy/brain:/home/agent/.gemini/antigravity-cli/brain')}")
+            elif agent_id == "opencode":
+                lines.append(f"      - {_yq(f'{state_str}/memory/opencode:/home/agent/.local/share/opencode')}")
 
         lines.append("    networks:")
         lines.append("      - egress" if internet else f"      - net_{agent_id}")
@@ -1651,6 +1662,102 @@ if __name__ == "__main__":
 '''
 
 
+def render_opencode_config(profile: Profile) -> str:
+    """Render generated/opencode/opencode.json with sandbox-aligned permissions."""
+    all_roots = _dedupe([
+        *(r.resolved_mount_path() for r in profile.repos),
+        *(m.resolved_target() for m in profile.mounts),
+    ])
+    rw_roots = _dedupe([
+        *(r.resolved_mount_path() for r in profile.repos if r.mode == "rw"),
+        *(m.resolved_target() for m in profile.mounts if m.mode == "rw"),
+    ])
+
+    # OpenCode evaluates permissions sequentially (last matching rule wins):
+    # emit broad allows first, then specific denies last so denies always win.
+    permissions: list[dict[str, str]] = []
+    for p in _dedupe([*all_roots, "/tmp", "/opt/aivory"]):
+        permissions.append({"action": "read", "resource": f"{p}/**", "effect": "allow"})
+        permissions.append({"action": "read", "resource": p, "effect": "allow"})
+
+    for p in _dedupe([*rw_roots, "/tmp", *profile.sandbox.allow_write]):
+        permissions.append({"action": "write", "resource": f"{p}/**", "effect": "allow"})
+        permissions.append({"action": "write", "resource": p, "effect": "allow"})
+
+    permissions.append({
+        "action": "shell",
+        "resource": "*",
+        "effect": "allow" if profile.sandbox.auto_allow_bash else "ask",
+    })
+
+    deny_read_patterns = _dedupe([
+        "**/.env",
+        "**/.env.*",
+        "**/*.env",
+        "**/.envrc",
+        "**/*.pem",
+        "**/*.key",
+        "**/*.p12",
+        "**/*.pfx",
+        "**/*.p8",
+        "**/*.jks",
+        "**/*.keystore",
+        "**/*.crt",
+        "**/*.cer",
+        "**/*.der",
+        "**/secrets/**",
+        "**/Secrets/**",
+        "**/SECRETS/**",
+        "**/secret/**",
+        "**/.secrets/**",
+        "**/.aws/**",
+        "/home/agent/.aivory/**",
+        "/etc/aivory/ssh/**",
+        "/home/agent/.claude/.credentials.json",
+        "/home/agent/.codex/auth.json",
+        "/home/agent/.gemini/antigravity-cli/jetski_state.pbtxt",
+        *(f"{p.rstrip('/')}/**" if not p.endswith("*") else p for p in profile.sandbox.deny_read),
+    ])
+    for pat in deny_read_patterns:
+        permissions.append({"action": "read", "resource": pat, "effect": "deny"})
+
+    git_mode = profile.effective_git_mode()
+    deny_write_patterns = [
+        "**/.claude/**",
+        "**/.codex/**",
+        "**/.gemini/**",
+        "**/.opencode/**",
+        "**/opencode.json",
+        "**/AGENTS.md",
+        "**/CLAUDE.md",
+        "**/GEMINI.md",
+        "/opt/aivory/**",
+        "/etc/**",
+    ]
+    if git_mode == "host-ro":
+        deny_write_patterns.append("**/.git/**")
+    elif git_mode == "host-rw":
+        deny_write_patterns.append("**/.git/hooks/**")
+    for pat in _dedupe(deny_write_patterns):
+        permissions.append({"action": "write", "resource": pat, "effect": "deny"})
+
+    data: dict = {
+        "$schema": "https://opencode.ai/config.json",
+        "autoupdate": False,
+        "instructions": ["/home/agent/.config/opencode/AGENTS.md"],
+        "permissions": permissions,
+    }
+    if profile.features.browser_live:
+        data["mcp"] = {
+            "playwright": {
+                "type": "local",
+                "command": ["/opt/aivory/browser/mcp.sh"],
+                "enabled": True,
+            }
+        }
+    return json.dumps(data, indent=2) + "\n"
+
+
 # --- Dynamic AGENTS.md --------------------------------------------------------
 
 def render_agents_md(profile: Profile) -> str:
@@ -1841,6 +1948,20 @@ def render_agents_md(profile: Profile) -> str:
         else:
             lines.append("- Network: direct internet is disabled and `ssh.allowed_hosts` is empty (outbound SSH is blocked).")
 
+    if profile.strata.enabled:
+        model_desc = (
+            f"{profile.strata.family}/{profile.strata.model}"
+            if (profile.strata.family and profile.strata.model)
+            else (profile.strata.model or "configured host model")
+        )
+        lines.extend([
+            "",
+            "## Local inference (Strata)",
+            "",
+            f"- This profile is configured for host Strata inference on port `{profile.strata.port}` (model: `{model_desc}`, context: `{profile.strata.context}`).",
+            "- Launch with `aivory <agent> --strata` (e.g. `aivory opencode --strata`) to connect via an isolated Unix-socket bridge with no direct internet egress.",
+        ])
+
     if profile.features.persistent_memory:
         lines.extend([
             "",
@@ -1916,9 +2037,10 @@ def generate_all(
     gen_dir = state_dir / generated_subdir
 
     # Runtime directories expected by compose bind mounts.
-    for sub in ("empty", "logs", "clipboard", "ssh"):
+    for sub in ("empty", "logs", "clipboard", "ssh", "strata"):
         (state_dir / sub).mkdir(parents=True, exist_ok=True)
     os.chmod(state_dir / "ssh", 0o700)
+    os.chmod(state_dir / "strata", 0o700)
     for aid in profile.enabled_agents():
         (state_dir / "browser" / aid).mkdir(parents=True, exist_ok=True)
         if aid == "claude":
@@ -1930,6 +2052,8 @@ def generate_all(
             (state_dir / "memory" / "agy" / "rules").mkdir(parents=True, exist_ok=True)
             (state_dir / "memory" / "agy" / "skills").mkdir(parents=True, exist_ok=True)
             (state_dir / "memory" / "agy" / "brain").mkdir(parents=True, exist_ok=True)
+        elif aid == "opencode":
+            (state_dir / "memory" / "opencode").mkdir(parents=True, exist_ok=True)
 
     staged_reqs = _stage_pip_requirements(profile, state_dir)
     dockerfile_text = render_dockerfile(profile, staged_requirements=staged_reqs)
@@ -1964,6 +2088,8 @@ def generate_all(
         _atomic_write(gen_dir / "agy" / "mcp_config.json", render_agy_mcp(profile), 0o644)
         _atomic_write(gen_dir / "agy" / "hooks.json", render_agy_hooks(), 0o644)
         _atomic_write(gen_dir / "agy" / "guard.py", render_agy_guard(profile), 0o755)
+    if "opencode" in enabled:
+        _atomic_write(gen_dir / "opencode" / "opencode.json", render_opencode_config(profile), 0o644)
 
     # Optional postgres multi-DB init script.
     pg_cfg = profile.services.get("postgres")

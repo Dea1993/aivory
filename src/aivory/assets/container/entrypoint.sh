@@ -96,14 +96,26 @@ if [ "$bad" -ne 0 ]; then
 fi
 
 # --- 2. Generated configuration & instructions ---------------------------------
-mkdir -p "$HOME/.codex" "$HOME/.claude" "$HOME/.gemini/config" "$HOME/.gemini/antigravity-cli" "$HOME/.aivory"
+mkdir -p "$HOME/.codex" "$HOME/.claude" "$HOME/.gemini/config" "$HOME/.gemini/antigravity-cli" \
+         "$HOME/.config/opencode" "$HOME/.local/share/opencode" "$HOME/.aivory"
 chmod 700 "$HOME/.aivory"
+
+# Fallback for existing volumes where ~/.local or ~/.cache was created owned by root.
+if ! mkdir -p "$HOME/.local/state/opencode" 2>/dev/null || [ ! -w "$HOME/.local/state/opencode" ]; then
+  export XDG_STATE_HOME="$HOME/.aivory/xdg-state"
+  mkdir -p "$XDG_STATE_HOME/opencode"
+fi
+if ! mkdir -p "$HOME/.cache/opencode" 2>/dev/null || [ ! -w "$HOME/.cache/opencode" ]; then
+  export XDG_CACHE_HOME="$HOME/.aivory/xdg-cache"
+  mkdir -p "$XDG_CACHE_HOME/opencode"
+fi
 
 if [ -f "$GEN/AGENTS.md" ]; then
   install -m 0644 "$GEN/AGENTS.md" "$HOME/.codex/AGENTS.md"
   install -m 0644 "$GEN/AGENTS.md" "$HOME/.claude/CLAUDE.md"
   install -m 0644 "$GEN/AGENTS.md" "$HOME/.gemini/GEMINI.md"
   install -m 0644 "$GEN/AGENTS.md" "$HOME/.gemini/AGENTS.md"
+  install -m 0644 "$GEN/AGENTS.md" "$HOME/.config/opencode/AGENTS.md"
 fi
 
 if [ -f "$GEN/codex/config.toml" ]; then
@@ -224,6 +236,48 @@ fi
 if [ -f "$GEN/agy/hooks.json" ]; then
   install -m 0644 "$GEN/agy/hooks.json" "$HOME/.gemini/config/hooks.json"
 fi
+write_opencode_config() {
+  [ -f "$GEN/opencode/opencode.json" ] || return 0
+  python3 - "$GEN/opencode/opencode.json" "$HOME/.config/opencode/opencode.json" <<'PYEOF'
+import json, os, pathlib, sys
+
+gen_path = pathlib.Path(sys.argv[1])
+cfg_path = pathlib.Path(sys.argv[2])
+data = json.loads(gen_path.read_text(encoding="utf-8"))
+
+if os.environ.get("AIVORY_STRATA") == "1":
+    sport = os.environ.get("AIVORY_STRATA_PORT", "8080").strip() or "8080"
+    smodel = os.environ.get("AIVORY_STRATA_MODEL", "").strip() or "strata-local"
+    providers = dict(data.get("provider") or {})
+    providers["strata"] = {
+        "npm": "@ai-sdk/openai-compatible",
+        "name": "Strata (local)",
+        "options": {
+            "baseURL": f"http://127.0.0.1:{sport}/v1",
+            "apiKey": "strata-local",
+        },
+        "models": {
+            smodel: {
+                "name": f"Strata ({smodel})",
+            }
+        },
+    }
+    data["provider"] = providers
+    data["model"] = f"strata/{smodel}"
+else:
+    env_model = os.environ.get("MODEL", "").strip()
+    if env_model:
+        data["model"] = env_model
+
+cfg_path.parent.mkdir(parents=True, exist_ok=True)
+cfg_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+os.chmod(cfg_path, 0o644)
+PYEOF
+}
+[ "$agent" != opencode ] || {
+  write_opencode_config
+  [ "${AIVORY_STRATA:-0}" != "1" ] || export OPENCODE_DISABLE_AUTOUPDATE=true
+}
 
 if [ "${AIVORY_SSH_ENABLED:-0}" = "1" ] && [ -f "$GEN/ssh/client_config" ]; then
   mkdir -p "$HOME/.ssh"
@@ -360,6 +414,46 @@ start_forwards() {
   done
 }
 
+# --- 3b. Local host Strata inference bridge on localhost -----------------------
+start_strata() {
+  [ "${AIVORY_STRATA:-0}" = "1" ] || return 0
+  local sport="${AIVORY_STRATA_PORT:-8080}"
+  local ssock="${AIVORY_STRATA_SOCK:-}"
+  if [ "${AIVORY_INTERNET_ACCESS:-0}" = "0" ]; then
+    unset HTTP_PROXY HTTPS_PROXY http_proxy https_proxy
+  fi
+  if [ -n "$ssock" ] && [ -S "$ssock" ] && command -v socat >/dev/null 2>&1; then
+    [[ $sport =~ ^[0-9]+$ ]] || { say "ERROR: invalid AIVORY_STRATA_PORT '$sport'"; exit 1; }
+    setsid socat "TCP4-LISTEN:$sport,bind=127.0.0.1,fork,reuseaddr" "UNIX-CONNECT:$ssock" >/dev/null 2>&1 &
+    if [ -r /proc/net/if_inet6 ]; then
+      setsid socat "TCP6-LISTEN:$sport,bind=[::1],ipv6only=1,fork,reuseaddr" "UNIX-CONNECT:$ssock" >/dev/null 2>&1 &
+    fi
+    for _ in $(seq 20); do
+      if python3 -c 'import socket,sys; s=socket.create_connection(("127.0.0.1", int(sys.argv[1])), 0.2); s.close()' "$sport" 2>/dev/null; then
+        break
+      fi
+      sleep 0.1
+    done
+  else
+    say "WARNING: Strata bridge socket '$ssock' is not available"
+  fi
+  case "$agent" in
+    claude)
+      export ANTHROPIC_BASE_URL="http://127.0.0.1:${sport}"
+      export ANTHROPIC_AUTH_TOKEN="strata-local"
+      export ANTHROPIC_API_KEY="${ANTHROPIC_API_KEY:-strata-local}"
+      if [ -n "${AIVORY_STRATA_MODEL:-}" ]; then
+        export ANTHROPIC_MODEL="${AIVORY_STRATA_MODEL}"
+      fi ;;
+    codex)
+      export OPENAI_BASE_URL="http://127.0.0.1:${sport}/v1"
+      export OPENAI_API_KEY="${OPENAI_API_KEY:-strata-local}" ;;
+    opencode)
+      export OPENCODE_DISABLE_AUTOUPDATE=true
+      write_opencode_config ;;
+  esac
+}
+
 # --- 4. Virtual display for live browser (`aivory browser`) --------------------
 BROWSER_DIR=/var/lib/aivory-browser
 start_browser() {
@@ -482,17 +576,20 @@ agent_cmd() {
       cmd=(agy)
       [ "${AIVORY_INNER_SANDBOX:-1}" = "1" ] && cmd+=(--sandbox)
       cmd+=(--settings "$HOME/.aivory/agy-settings.json") ;;
+    opencode)
+      cmd=(opencode) ;;
     *)
-      say "ERROR: unknown agent '$agent' (claude | codex | agy)"
+      say "ERROR: unknown agent '$agent' (claude | codex | agy | opencode)"
       exit 1 ;;
   esac
 }
 
 logged_in() {
   case "$agent" in
-    codex)  codex login status >/dev/null 2>&1 ;;
-    claude) [ -n "${ANTHROPIC_API_KEY:-}" ] || [ -s "$HOME/.claude/.credentials.json" ] ;;
-    agy)    [ -n "${GEMINI_API_KEY:-}" ] || [ -e "$agy_oauth_file" ] ;;
+    codex)    [ "${AIVORY_STRATA:-0}" = "1" ] || codex login status >/dev/null 2>&1 ;;
+    claude)   [ -n "${ANTHROPIC_API_KEY:-}" ] || [ -s "$HOME/.claude/.credentials.json" ] ;;
+    agy)      [ -n "${GEMINI_API_KEY:-}" ] || [ -e "$agy_oauth_file" ] ;;
+    opencode) [ "${AIVORY_STRATA:-0}" = "1" ] || [ -s "$HOME/.local/share/opencode/auth.json" ] || [ -n "${OPENAI_API_KEY:-}" ] || [ -n "${ANTHROPIC_API_KEY:-}" ] || [ -n "${OPENROUTER_API_KEY:-}" ] ;;
   esac
 }
 
@@ -534,23 +631,26 @@ do_login() {
         write_agy_settings
         echo "Antigravity will ask you to log in when it starts."
       fi ;;
+    opencode)
+      echo "OpenCode supports cloud providers via 'opencode auth login' or offline local Strata via 'aivory opencode --strata'."
+      opencode auth login || true ;;
   esac
 }
 
 agent_cmd
 case "$mode" in
   doctor)
-    start_forwards; session_git_all
+    start_forwards; start_strata; session_git_all
     exec bash "$AV/container/doctor.sh" ;;
   login)
     do_login
     if [ "$agent" = claude ] && ! logged_in; then exec "${cmd[@]}"; fi
     if [ "$agent" = agy ] && [ -z "${GEMINI_API_KEY:-}" ]; then exec "${cmd[@]}"; fi ;;
   shell)
-    start_forwards; session_git_all; start_browser
+    start_forwards; start_strata; session_git_all; start_browser
     exec bash ;;
   run)
-    start_forwards; session_git_all; start_browser
+    start_forwards; start_strata; session_git_all; start_browser
     exec "$@" ;;
   agent)
     if [ "$agent" = agy ]; then
@@ -562,7 +662,7 @@ case "$mode" in
         esac
       done
     fi
-    start_forwards; session_git_all; start_browser
+    start_forwards; start_strata; session_git_all; start_browser
     if ! logged_in; then
       echo "You are not logged in to $agent yet."
       do_login

@@ -1,6 +1,6 @@
 # aivory
 
-Polymorphic rootless Podman sandbox for coding agents (**Claude Code**, **Codex**, **Antigravity CLI**).
+Polymorphic rootless Podman sandbox for coding agents (**Claude Code**, **Codex**, **Antigravity CLI**, **OpenCode**).
 
 Each environment is defined by a **TOML profile** (`~/.config/aivory/profiles/<name>.toml`) configured through a **Textual TUI wizard**. You can mount one or more repositories (`rw` or `ro`, with optional custom container `mount_path`), add agnostic extra host mounts (`[[mounts]]`) and non-secret environment variables (`[env]`), choose which agents, toolchains, extra packages, and sidecar services to install, tune the inner bubblewrap sandbox, assign a dedicated agent SSH identity (`[ssh]`), and customize secret masks.
 
@@ -13,6 +13,7 @@ Each environment is defined by a **TOML profile** (`~/.config/aivory/profiles/<n
 - **Dedicated agent SSH identity (`[ssh]`)**: assign the agent its own keypair (`aivory ssh-keygen`) rather than exposing your personal `~/.ssh`, using an isolated host `ssh-agent` (default) or a read-only key mount, sanitized `ssh_config`/`config.d/`, and an optional allowlisted host SSH tunnel when `internet_access = false`.
 - **Configurable Git mode (`session` / `log-only` / `host-ro` / `host-rw` / `none`)**: by default real `.git` directories stay hidden and each `rw` repo gets an isolated single-commit `session-git` baseline; you can also provide a read-only commit-log snapshot with no diffs (`log-only`), expose real `.git` read-only (`host-ro`) or writable with protected `.git/hooks` (`host-rw`), or disable `git` entirely (`none`).
 - **Tamper-proof agent policies**: `AGENTS.md`, managed settings, and `guard.py` hooks are generated dynamically in `~/.local/state/aivory/<profile>/generated/` (never written into your repositories).
+- **Local inference via Strata (`--strata`)**: optionally connect `opencode`, `claude`, or `codex` to a native host [Strata](https://github.com/Niko1221/Strata) server through a locked-down Unix-socket bridge (`127.0.0.1:<port>` only, zero direct internet egress). Currently focused on AMD GPUs/APUs (`aivory strata setup|doctor|models|use|up|down|monitor|status`).
 
 ## Requirements
 
@@ -77,15 +78,16 @@ Generated artifacts (`Dockerfile`, `compose.yml`, `compose.masks.yml`, `generate
 ## Main Commands
 
 ```bash
-aivory [-p <profile>] [-r <repo>] [--squid] ...  select profile, starting repo, or force Squid for this launch
-aivory [claude|codex|agy] [args...]              start default or selected agent
-aivory shell [agent]                             interactive bash inside the sandbox
-aivory run [agent] -- <cmd...>                   run a command inside the sandbox
+aivory [-p <profile>] [-r <repo>] [--squid] [--strata] ...  select profile, starting repo, Squid override, or local Strata
+aivory [claude|codex|agy|opencode] [--strata] [args...]     start default or selected agent
+aivory strata setup|doctor|models|use|up|down|monitor|status  manage host Strata inference (AMD GPUs)
+aivory shell [agent] [--strata]                  interactive bash inside the sandbox
+aivory run [agent] [--strata] -- <cmd...>        run a command inside the sandbox
 aivory login [agent]                             log in / set API key
 aivory browser [agent] [opts] [prompt]           run agent with live noVNC browser
 aivory psql|mariadb|mysql|redis|valkey|mongosh [args...]  sidecar CLIs
 aivory logs [target]                             follow output captured by `make <target>`
-aivory doctor [agent]                            run full self-test
+aivory doctor [agent] [--strata]                 run full self-test
 aivory status                                    show configuration and running containers
 aivory ssh-keygen [profile]                       generate a dedicated ed25519 SSH keypair for the agent
 aivory build [--force]                           (re)build the sandbox image

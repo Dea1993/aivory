@@ -855,6 +855,131 @@ class TestContainerScripts(unittest.TestCase):
                 bproc.wait(timeout=3)
                 srv.close()
 
+    def test_entrypoint_opencode_and_strata_modes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            ws = root / "workspace"
+            gen = root / "generated"
+            masks = root / "masks.list"
+            home.mkdir()
+            ws.mkdir()
+            (gen / "opencode").mkdir(parents=True)
+            (gen / "AGENTS.md").write_text("# test instructions\n", encoding="utf-8")
+            (gen / "opencode" / "opencode.json").write_text(
+                json.dumps({"autoupdate": False, "permissions": []}) + "\n",
+                encoding="utf-8",
+            )
+            masks.write_text("", encoding="utf-8")
+
+            # Use a fake socket file via strata_bridge? Even simpler: point AIVORY_STRATA_SOCK to a real Unix socket.
+            import socket
+
+            sock_path = root / "strata.sock"
+            us = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            us.bind(str(sock_path))
+            us.listen(1)
+            try:
+                base_env = {
+                    **os.environ,
+                    "HOME": str(home),
+                    "AIVORY_AV_DIR": str(ASSETS),
+                    "AIVORY_GEN_DIR": str(gen),
+                    "AIVORY_MASKS_FILE": str(masks),
+                    "AIVORY_WORKSPACE": str(ws),
+                    "AIVORY_INTERNET_ACCESS": "0",
+                    "AIVORY_REPOS": "",
+                    "HTTP_PROXY": "http://proxy:3128",
+                    "HTTPS_PROXY": "http://proxy:3128",
+                }
+
+                # 1. opencode with AIVORY_STRATA=1
+                oc_env = {
+                    **base_env,
+                    "AGENT": "opencode",
+                    "AIVORY_STRATA": "1",
+                    "AIVORY_STRATA_PORT": "18899",
+                    "AIVORY_STRATA_SOCK": str(sock_path),
+                    "AIVORY_STRATA_MODEL": "qwen-q2",
+                }
+                res = subprocess.run(
+                    [
+                        "bash",
+                        str(ENTRYPOINT),
+                        "run",
+                        "bash",
+                        "-c",
+                        'printf "%s|%s|%s" "${HTTP_PROXY:-UNSET}" "${HTTPS_PROXY:-UNSET}" "${OPENCODE_DISABLE_AUTOUPDATE:-}"',
+                    ],
+                    env=oc_env,
+                    text=True,
+                    capture_output=True,
+                    timeout=10,
+                    check=False,
+                )
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertEqual(res.stdout, "UNSET|UNSET|true")
+                self.assertTrue((home / ".config" / "opencode" / "AGENTS.md").is_file())
+                cfg = json.loads((home / ".config" / "opencode" / "opencode.json").read_text(encoding="utf-8"))
+                self.assertEqual(cfg["model"], "strata/qwen-q2")
+                self.assertEqual(cfg["provider"]["strata"]["options"]["baseURL"], "http://127.0.0.1:18899/v1")
+
+                # 2. claude with AIVORY_STRATA=1
+                cl_env = {
+                    **base_env,
+                    "AGENT": "claude",
+                    "AIVORY_STRATA": "1",
+                    "AIVORY_STRATA_PORT": "18899",
+                    "AIVORY_STRATA_SOCK": str(sock_path),
+                    "AIVORY_STRATA_MODEL": "qwen-q2",
+                }
+                res_cl = subprocess.run(
+                    [
+                        "bash",
+                        str(ENTRYPOINT),
+                        "run",
+                        "bash",
+                        "-c",
+                        'printf "%s|%s|%s" "${ANTHROPIC_BASE_URL:-}" "${ANTHROPIC_MODEL:-}" "${HTTP_PROXY:-UNSET}"',
+                    ],
+                    env=cl_env,
+                    text=True,
+                    capture_output=True,
+                    timeout=10,
+                    check=False,
+                )
+                self.assertEqual(res_cl.returncode, 0, res_cl.stderr)
+                self.assertEqual(res_cl.stdout, "http://127.0.0.1:18899|qwen-q2|UNSET")
+
+                # 3. codex with AIVORY_STRATA=1
+                cx_env = {
+                    **base_env,
+                    "AGENT": "codex",
+                    "AIVORY_STRATA": "1",
+                    "AIVORY_STRATA_PORT": "18899",
+                    "AIVORY_STRATA_SOCK": str(sock_path),
+                    "AIVORY_STRATA_MODEL": "qwen-q2",
+                }
+                res_cx = subprocess.run(
+                    [
+                        "bash",
+                        str(ENTRYPOINT),
+                        "run",
+                        "bash",
+                        "-c",
+                        'printf "%s|%s" "${OPENAI_BASE_URL:-}" "${OPENAI_API_KEY:-}"',
+                    ],
+                    env=cx_env,
+                    text=True,
+                    capture_output=True,
+                    timeout=10,
+                    check=False,
+                )
+                self.assertEqual(res_cx.returncode, 0, res_cx.stderr)
+                self.assertEqual(res_cx.stdout, "http://127.0.0.1:18899/v1|strata-local")
+            finally:
+                us.close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 DEFAULT_PROXY_IMAGE = "docker.io/ubuntu/squid:latest"
+STRATA_SUPPORTED_AGENTS = frozenset({"opencode", "claude", "codex"})
 
 
 @dataclass(frozen=True)
@@ -98,6 +99,16 @@ AGENTS: dict[str, AgentSpec] = {
         allowlist_file="allowlist.agy.txt",
         home_volume="home_agy",
         requires_toolchains=(),
+    ),
+    "opencode": AgentSpec(
+        id="opencode",
+        label="OpenCode",
+        description="OpenCode CLI coding agent (local Strata & cloud models)",
+        default_version="latest",
+        default_model="",
+        allowlist_file="allowlist.opencode.txt",
+        home_volume="home_opencode",
+        requires_toolchains=("node",),
     ),
 }
 
@@ -418,6 +429,7 @@ DEFAULT_MASK_PRESET = MaskPreset(
         ".agents",
         ".agent",
         ".gemini",
+        ".opencode",
         ".cursor",
         ".vscode",
         ".idea",
@@ -426,6 +438,7 @@ DEFAULT_MASK_PRESET = MaskPreset(
         "AGENTS.md",
         "CLAUDE.md",
         "GEMINI.md",
+        "opencode.json",
         ".mcp.json",
         ".cursorrules",
         ".pre-commit-config.yaml",

@@ -24,7 +24,7 @@ from aivory.profiles import (
     save_profile,
     set_active_profile,
 )
-from aivory.runtime import AivoryRuntimeError, compose_cmd, prepare, resolve_workdir, show_logs, start_services
+from aivory.runtime import AivoryRuntimeError, StrataBridge, compose_cmd, prepare, resolve_workdir, show_logs, start_services
 from aivory.schema import MountConfig, NetworkConfig, RepoConfig, SandboxConfig, ServiceConfig, SshConfig, default_profile
 from aivory.wizard import (
     available_commands_for_profile,
@@ -140,6 +140,94 @@ class TestRuntimeHelpers(unittest.TestCase):
             self.assertIn("generated-squid", str(squid_art.generated_dir))
             self.assertNotIn("HTTPS_PROXY", norm_art.compose_path.read_text(encoding="utf-8"))
             self.assertIn("HTTPS_PROXY", squid_art.compose_path.read_text(encoding="utf-8"))
+
+            # Restricted profile with use_strata=True skips proxy-claude unless force_squid=True.
+            restricted = default_profile("rest", repos=[RepoConfig(path=str(repo), name="app")])
+            with mock.patch("aivory.runtime.subprocess.run") as mrun:
+                start_services(restricted, sdir, "podman-compose", "claude", use_strata=True)
+                mrun.assert_not_called()
+            with mock.patch("aivory.runtime.subprocess.run") as mrun:
+                mrun.return_value = subprocess.CompletedProcess([], 0, "", "")
+                start_services(restricted, sdir, "podman-compose", "claude", use_strata=True, force_squid=True)
+                mrun.assert_called_once()
+                self.assertIn("proxy-claude", mrun.call_args[0][0])
+
+    def test_strata_bridge_lifecycle_and_http_roundtrip(self) -> None:
+        import http.server
+        import socket
+        import threading
+        import time
+
+        class _Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                body = json.dumps({"data": [{"id": "qwen-test-q2"}]}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, _fmt: str, *_args: object) -> None:
+                return
+
+        srv = http.server.HTTPServer(("127.0.0.1", 0), _Handler)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                sdir = Path(tmp) / "state"
+                repo = Path(tmp) / "app"
+                repo.mkdir()
+                prof = default_profile("stbridge", repos=[RepoConfig(path=str(repo), name="app")])
+                prof.strata.port = port
+                prof.strata.auto_start = False
+
+                with (
+                    mock.patch("aivory.strata.is_strata_reachable", return_value=True),
+                    mock.patch("aivory.strata.query_strata_models", return_value=["qwen-test-q2"]),
+                ):
+                    with StrataBridge(prof, sdir, enabled=True) as env_out:
+                        self.assertEqual(env_out["AIVORY_STRATA"], "1")
+                        self.assertEqual(env_out["AIVORY_STRATA_PORT"], str(port))
+                        self.assertEqual(env_out["AIVORY_STRATA_MODEL"], "qwen-test-q2")
+                        sock_name = Path(env_out["AIVORY_STRATA_SOCK"]).name
+                        host_sock = sdir / "strata" / sock_name
+                        self.assertTrue(host_sock.exists())
+                        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as us:
+                            us.connect(str(host_sock))
+                            us.sendall(b"GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+                            chunks = []
+                            while True:
+                                d = us.recv(4096)
+                                if not d:
+                                    break
+                                chunks.append(d)
+                        resp = b"".join(chunks).decode("utf-8")
+                        self.assertIn("200 OK", resp)
+                        self.assertIn("qwen-test-q2", resp)
+                    # Socket cleaned up on exit
+                    time.sleep(0.05)
+                    self.assertFalse(host_sock.exists())
+
+                # Unreachable with auto_start=False raises AivoryRuntimeError
+                with mock.patch("aivory.strata.is_strata_reachable", return_value=False):
+                    with self.assertRaises(AivoryRuntimeError):
+                        with StrataBridge(prof, sdir, enabled=True):
+                            pass
+
+                # Unreachable with auto_start=True calls ensure_strata_running
+                prof.strata.auto_start = True
+                with (
+                    mock.patch("aivory.strata.is_strata_reachable", return_value=False),
+                    mock.patch("aivory.strata.query_strata_models", return_value=["qwen-test-q2"]),
+                    mock.patch("aivory.strata.ensure_strata_running") as m_ensure,
+                ):
+                    with StrataBridge(prof, sdir, enabled=True):
+                        m_ensure.assert_called_once_with(prof)
+        finally:
+            srv.shutdown()
+            srv.server_close()
 
 
 class TestWizardLogic(unittest.TestCase):
@@ -373,7 +461,53 @@ class TestWizardLogic(unittest.TestCase):
                             f"{cls} clipped: size={w.size} virtual={w.virtual_size}",
                         )
 
+                # Check Tab 3 (Agents + Strata) wraps cleanly at 80x30 too.
+                app3.query_one("#tabs", TabbedContent).active = "tab-agents"
+                await pilot.pause()
+                for cls in (".hint", ".section-title", ".switch-label"):
+                    for w in app3.query(f"#tab-agents {cls}"):
+                        self.assertLessEqual(w.size.width, 80, f"{cls} too wide: {w}")
+                        self.assertGreaterEqual(
+                            w.size.height,
+                            w.virtual_size.height,
+                            f"{cls} clipped: size={w.size} virtual={w.virtual_size}",
+                        )
+
         asyncio.run(_exercise())
+
+    def test_wizard_opencode_and_strata_roundtrip(self) -> None:
+        st = default_wizard_state("oc-wiz", initial_repo=Path("/tmp/myrepo"))
+        st["selected_agents"] = ["opencode"]
+        st["default_agent"] = "opencode"
+        st["strata_enabled"] = True
+        st["strata_auto_start"] = False
+        st["strata_port"] = "8091"
+        st["strata_family"] = "coder"
+        st["strata_model"] = "q2_0"
+        st["strata_context"] = "64k"
+
+        p = wizard_state_to_profile(st)
+        self.assertEqual(p.validate(), [])
+        self.assertEqual(p.default_agent, "opencode")
+        self.assertTrue(p.strata.enabled)
+        self.assertFalse(p.strata.auto_start)
+        self.assertEqual(p.strata.port, 8091)
+        self.assertEqual(p.strata.family, "coder")
+        self.assertEqual(p.strata.model, "q2_0")
+        self.assertEqual(p.strata.context, "64k")
+
+        cmds = dict(available_commands_for_profile(p))
+        self.assertIn("aivory opencode", cmds)
+        self.assertIn("aivory <agent> --strata", cmds)
+        self.assertIn("aivory strata doctor|models|up|down", cmds)
+
+        st2 = profile_to_wizard_state(p)
+        self.assertEqual(st2["strata_enabled"], True)
+        self.assertEqual(st2["strata_auto_start"], False)
+        self.assertEqual(st2["strata_port"], "8091")
+        self.assertEqual(st2["strata_family"], "coder")
+        self.assertEqual(st2["strata_model"], "q2_0")
+        self.assertEqual(st2["strata_context"], "64k")
 
 
 class TestCliCommands(unittest.TestCase):
@@ -443,6 +577,8 @@ class TestCliCommands(unittest.TestCase):
                 # CLI --squid flag propagation on open-network profile.
                 p_open = default_profile("opencli", repos=[RepoConfig(path=str(r1), name="repo1")])
                 p_open.network = NetworkConfig(internet_access=True)
+                p_open.agents["opencode"].enabled = True
+                p_open.agents["agy"].enabled = True
                 save_profile(p_open)
                 with (
                     mock.patch("aivory.cli._ensure_podman_ready", return_value="podman-compose"),
@@ -465,6 +601,43 @@ class TestCliCommands(unittest.TestCase):
                     self.assertEqual(rc, 0)
                     self.assertTrue(m_start.call_args.kwargs["force_squid"])
                     self.assertEqual(m_run.call_args.args[4], "shell")
+
+                    # Post-agent `--strata` on opencode
+                    m_start.reset_mock()
+                    m_run.reset_mock()
+                    rc, _, _ = self._run_cli(["opencode", "--strata", "--prompt", "hi"])
+                    self.assertEqual(rc, 0)
+                    self.assertEqual(m_run.call_args.args[3], "opencode")
+                    self.assertTrue(m_start.call_args.kwargs["use_strata"])
+                    self.assertTrue(m_run.call_args.kwargs["use_strata"])
+                    self.assertEqual(m_run.call_args.args[5], ["--prompt", "hi"])
+
+                    # Global `--strata` before opencode
+                    m_start.reset_mock()
+                    m_run.reset_mock()
+                    rc, _, _ = self._run_cli(["--strata", "opencode"])
+                    self.assertEqual(rc, 0)
+                    self.assertEqual(m_run.call_args.args[3], "opencode")
+                    self.assertTrue(m_start.call_args.kwargs["use_strata"])
+                    self.assertTrue(m_run.call_args.kwargs["use_strata"])
+
+                    # `--strata` preserved after `--` in `aivory run`
+                    m_start.reset_mock()
+                    m_run.reset_mock()
+                    rc, _, _ = self._run_cli(["run", "opencode", "--strata", "--", "echo", "--strata"])
+                    self.assertEqual(rc, 0)
+                    self.assertTrue(m_run.call_args.kwargs["use_strata"])
+                    self.assertEqual(m_run.call_args.args[5], ["echo", "--strata"])
+
+                    # `agy --strata` rejected clearly
+                    rc, _, err = self._run_cli(["agy", "--strata"])
+                    self.assertNotEqual(rc, 0)
+                    self.assertIn("does not support --strata", err)
+
+                    # `uninstall --strata` rejected
+                    rc, _, err = self._run_cli(["--strata", "uninstall", "--dry-run"])
+                    self.assertNotEqual(rc, 0)
+                    self.assertIn("--strata", err)
 
                 # CLI ssh-keygen command
                 rc, out, _ = self._run_cli(["ssh-keygen", "myprof"])

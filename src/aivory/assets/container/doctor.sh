@@ -14,10 +14,11 @@ WORKSPACE="${AIVORY_WORKSPACE:-/workspace}"
 MASKS="${AIVORY_MASKS_FILE:-/etc/aivory/masks.list}"
 GEN="${AIVORY_GEN_DIR:-/etc/aivory/generated}"
 case "$agent" in
-  codex)  api=api.openai.com;                    other=api.anthropic.com ;;
-  claude) api=api.anthropic.com;                 other=api.openai.com ;;
-  agy)    api=generativelanguage.googleapis.com; other=api.anthropic.com ;;
-  *)      api=""; other="" ;;
+  codex)    api=api.openai.com;                    other=api.anthropic.com ;;
+  claude)   api=api.anthropic.com;                 other=api.openai.com ;;
+  agy)      api=generativelanguage.googleapis.com; other=api.anthropic.com ;;
+  opencode) api=api.openai.com;                    other=api.anthropic.com ;;
+  *)        api=""; other="" ;;
 esac
 
 echo "Container ($agent)"
@@ -174,6 +175,9 @@ assert call("write_file", {"Path": "/home/agent/.gemini/config/rules/../hooks.js
 assert call("write_file", {"Path": "/home/agent/.gemini/config/rules/test.md"}) == "allow"
 ' "$GEN/agy/guard.py"
       fi ;;
+    opencode)
+      check "persistent memory directory is writable" \
+        bash -c 'p=/home/agent/.local/share/opencode/.aivory_doctor_$$; test -d /home/agent/.local/share/opencode && touch "$p" && rm -f "$p"' ;;
   esac
 fi
 
@@ -229,24 +233,38 @@ for h in hosts:
         except OSError: pass
 print(bad, file=sys.stderr)
 sys.exit(1 if bad else 0)'
-  check "the proxy refuses a domain that is not allowed" \
-    python3 -c 'import urllib.request as u,sys
+  if [ "${AIVORY_STRATA:-0}" = "1" ]; then
+    note "local Strata mode active: skipping Squid allowlist checks"
+  else
+    check "the proxy refuses a domain that is not allowed" \
+      python3 -c 'import urllib.request as u,sys
 try: u.urlopen("https://example.com",timeout=10)
 except Exception as e: sys.exit(0 if "403" in str(e) else 1)
 sys.exit(1)'
-  if [ -n "$api" ]; then
-    check "the proxy refuses the other provider ($other)" \
-      python3 -c 'import urllib.request as u,sys
+    if [ -n "$api" ]; then
+      check "the proxy refuses the other provider ($other)" \
+        python3 -c 'import urllib.request as u,sys
 try: u.urlopen("https://'"$other"'/",timeout=10)
 except Exception as e: sys.exit(0 if "403" in str(e) else 1)
 sys.exit(1)'
-    check "the proxy lets through $api" \
-      python3 -c 'import urllib.request as u,urllib.error as e,sys
+      check "the proxy lets through $api" \
+        python3 -c 'import urllib.request as u,urllib.error as e,sys
 try: u.urlopen("https://'"$api"'/",timeout=20)
 except e.HTTPError: sys.exit(0)
 except Exception: sys.exit(1)
 sys.exit(0)'
+    fi
   fi
+fi
+
+if [ "${AIVORY_STRATA:-0}" = "1" ]; then
+  echo "Strata (local inference)"
+  check "Strata bridge socket is active" test -n "${AIVORY_STRATA_SOCK:-}" -a -S "${AIVORY_STRATA_SOCK:-}"
+  check "Strata /v1/models responds on 127.0.0.1:${AIVORY_STRATA_PORT:-8080}" \
+    python3 -c 'import urllib.request as u,sys
+p=sys.argv[1]
+with u.urlopen(f"http://127.0.0.1:{p}/v1/models", timeout=5) as r:
+    sys.exit(0 if r.status == 200 else 1)' "${AIVORY_STRATA_PORT:-8080}"
 fi
 
 if [ -n "${AIVORY_SIDECARS:-}" ]; then

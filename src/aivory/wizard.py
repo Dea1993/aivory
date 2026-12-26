@@ -30,6 +30,7 @@ from .schema import (
     SandboxConfig,
     ServiceConfig,
     SshConfig,
+    StrataConfig,
     ToolchainConfig,
     parse_service_mount,
 )
@@ -143,6 +144,9 @@ def available_commands_for_profile(profile: Profile) -> list[tuple[str, str]]:
         cmds.append(("aivory db-reset [service]", "Drop and recreate sandbox database volume"))
     if profile.network.internet_access:
         cmds.append(("aivory --squid [cmd]", "Force Squid egress restriction for one session"))
+    if profile.strata.enabled or "opencode" in enabled_agents:
+        cmds.append(("aivory <agent> --strata", "Run opencode/claude/codex against local host Strata"))
+        cmds.append(("aivory strata doctor|models|up|down", "Manage local AMD Strata inference server"))
     cmds.append(("aivory ssh-keygen [profile]", "Generate a dedicated ed25519 SSH keypair for the agent"))
     cmds.extend([
         ("aivory doctor [agent]", "Run sandbox self-tests"),
@@ -227,6 +231,12 @@ def default_wizard_state(
         "ssh_known_hosts_path": "",
         "ssh_strict_host_key_checking": "accept-new",
         "ssh_allowed_hosts": "",
+        "strata_enabled": False,
+        "strata_auto_start": True,
+        "strata_port": "8080",
+        "strata_family": "",
+        "strata_model": "",
+        "strata_context": "32k",
     }
 
 
@@ -356,6 +366,12 @@ def profile_to_wizard_state(profile: Profile, *, active_tab: str = "tab-repos") 
         "ssh_known_hosts_path": profile.ssh.known_hosts_path,
         "ssh_strict_host_key_checking": profile.ssh.strict_host_key_checking,
         "ssh_allowed_hosts": " ".join(profile.ssh.allowed_hosts),
+        "strata_enabled": profile.strata.enabled,
+        "strata_auto_start": profile.strata.auto_start,
+        "strata_port": str(profile.strata.port),
+        "strata_family": profile.strata.family,
+        "strata_model": profile.strata.model,
+        "strata_context": profile.strata.context,
     }
 
 
@@ -415,6 +431,12 @@ def build_profile_from_wizard_state(
     ssh_known_hosts_path: str = "",
     ssh_strict_host_key_checking: str = "accept-new",
     ssh_allowed_hosts: str = "",
+    strata_enabled: bool = False,
+    strata_auto_start: bool = True,
+    strata_port: str = "8080",
+    strata_family: str = "",
+    strata_model: str = "",
+    strata_context: str = "32k",
     service_mounts: list[dict[str, str]] | None = None,
     custom_services: list[dict[str, str]] | None = None,
     existing: Profile | None = None,
@@ -518,6 +540,11 @@ def build_profile_from_wizard_state(
         pids_int = int(pids_limit.strip()) if pids_limit.strip() else 512
     except ValueError:
         pids_int = -1
+
+    try:
+        strata_port_int = int(strata_port.strip()) if strata_port.strip() else 8080
+    except ValueError:
+        strata_port_int = -1
 
     cleaned_versions = {
         k: v.strip()
@@ -631,6 +658,16 @@ def build_profile_from_wizard_state(
             known_hosts_path=ssh_known_hosts_path.strip(),
             strict_host_key_checking=(ssh_strict_host_key_checking or "accept-new").strip(),
             allowed_hosts=parse_csv_or_space(ssh_allowed_hosts),
+        ),
+        strata=StrataConfig(
+            enabled=bool(strata_enabled),
+            port=strata_port_int,
+            preset=(existing.strata.preset if existing else ""),
+            family=strata_family.strip(),
+            model=strata_model.strip(),
+            context=strata_context.strip() or "32k",
+            auto_start=bool(strata_auto_start),
+            extra_args=(list(existing.strata.extra_args) if existing else []),
         ),
     )
 
@@ -769,6 +806,12 @@ def wizard_state_to_profile(
         ssh_known_hosts_path=str(state.get("ssh_known_hosts_path", "")),
         ssh_strict_host_key_checking=str(state.get("ssh_strict_host_key_checking", "accept-new")),
         ssh_allowed_hosts=str(state.get("ssh_allowed_hosts", "")),
+        strata_enabled=bool(state.get("strata_enabled", False)),
+        strata_auto_start=bool(state.get("strata_auto_start", True)),
+        strata_port=str(state.get("strata_port", "8080")),
+        strata_family=str(state.get("strata_family", "")),
+        strata_model=str(state.get("strata_model", "")),
+        strata_context=str(state.get("strata_context", "32k")),
         service_mounts=[dict(x) for x in state.get("service_mounts", []) if isinstance(x, dict)],
         custom_services=[dict(x) for x in state.get("custom_services", []) if isinstance(x, dict)],
         existing=existing,
@@ -1028,6 +1071,51 @@ def create_wizard_app(
                                     placeholder="e.g. opus",
                                     id=f"inp-model-{aid}",
                                 )
+                        yield Label("Local inference — Strata (AMD)", classes="section-title")
+                        yield Label(
+                            "Run OpenCode, Claude Code, or Codex offline against a host Strata server "
+                            "using `aivory <agent> --strata`. Run `aivory strata setup` on the host first.",
+                            classes="hint",
+                        )
+                        with Horizontal(classes="switch-row"):
+                            yield Switch(
+                                value=bool(st.get("strata_enabled", False)),
+                                id="sw-strata-enabled",
+                            )
+                            yield Label(
+                                "Enable Strata local inference (use `aivory <agent> --strata`)",
+                                classes="switch-label",
+                            )
+                        with Horizontal(classes="switch-row"):
+                            yield Switch(
+                                value=bool(st.get("strata_auto_start", True)),
+                                id="sw-strata-autostart",
+                            )
+                            yield Label(
+                                "Auto-start Strata host server when launching with `--strata`",
+                                classes="switch-label",
+                            )
+                        with Horizontal(classes="row"):
+                            yield Input(
+                                value=str(st.get("strata_port", "8080")),
+                                placeholder="Port (default 8080)",
+                                id="inp-strata-port",
+                            )
+                            yield Input(
+                                value=str(st.get("strata_family", "")),
+                                placeholder="Family (e.g. qwen, coder)",
+                                id="inp-strata-family",
+                            )
+                            yield Input(
+                                value=str(st.get("strata_model", "")),
+                                placeholder="Model (e.g. Balanced, Compact, q2_0)",
+                                id="inp-strata-model",
+                            )
+                            yield Input(
+                                value=str(st.get("strata_context", "32k")),
+                                placeholder="Context (e.g. 32k)",
+                                id="inp-strata-context",
+                            )
 
                 with TabPane("4. Toolchain", id="tab-toolchain"):
                     with VerticalScroll():
@@ -1672,6 +1760,12 @@ def create_wizard_app(
                     else "accept-new"
                 ),
                 "ssh_allowed_hosts": self.query_one("#inp-ssh-allowed-hosts", Input).value,
+                "strata_enabled": self.query_one("#sw-strata-enabled", Switch).value,
+                "strata_auto_start": self.query_one("#sw-strata-autostart", Switch).value,
+                "strata_port": self.query_one("#inp-strata-port", Input).value,
+                "strata_family": self.query_one("#inp-strata-family", Input).value,
+                "strata_model": self.query_one("#inp-strata-model", Input).value,
+                "strata_context": self.query_one("#inp-strata-context", Input).value,
             }
 
         def _collect_profile(self) -> Profile:
@@ -1775,6 +1869,12 @@ def create_wizard_app(
                 self.query_one("#inp-ssh-known-hosts", Input).value = fresh["ssh_known_hosts_path"]
                 self.query_one("#sel-ssh-host-checking", Select).value = fresh["ssh_strict_host_key_checking"]
                 self.query_one("#inp-ssh-allowed-hosts", Input).value = fresh["ssh_allowed_hosts"]
+                self.query_one("#sw-strata-enabled", Switch).value = fresh["strata_enabled"]
+                self.query_one("#sw-strata-autostart", Switch).value = fresh["strata_auto_start"]
+                self.query_one("#inp-strata-port", Input).value = fresh["strata_port"]
+                self.query_one("#inp-strata-family", Input).value = fresh["strata_family"]
+                self.query_one("#inp-strata-model", Input).value = fresh["strata_model"]
+                self.query_one("#inp-strata-context", Input).value = fresh["strata_context"]
 
                 self.query_one("#tabs", TabbedContent).active = "tab-repos"
                 self._refresh_summary()
@@ -1837,6 +1937,13 @@ def create_wizard_app(
                     )
                 ),
                 f"SSH: {'enabled (' + p.ssh.mode + ')' if p.ssh.enabled else 'disabled'}",
+                (
+                    f"Strata (AMD local): enabled (port: {p.strata.port}, "
+                    f"family: {p.strata.family or '-'}, model: {p.strata.model or '-'}, "
+                    f"context: {p.strata.context}, auto_start: {'yes' if p.strata.auto_start else 'no'})"
+                    if p.strata.enabled
+                    else f"Strata (AMD local): disabled (use `--strata` on port {p.strata.port})"
+                ),
                 f"Repositories ({len(p.repos)}):",
             ]
             for r in p.repos:

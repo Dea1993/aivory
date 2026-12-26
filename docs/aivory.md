@@ -39,6 +39,7 @@ All generated runtime artifacts live here — **nothing is ever written into you
 | `memory/<agent>/` | Host-side persistent agent memory directories |
 | `clipboard/` | Temporary Unix socket for the image-only clipboard bridge |
 | `ssh/` | Temporary Unix sockets (`agent-*.sock`, `tunnel-*.sock`) and allowlist for the isolated SSH bridge |
+| `strata/` | Temporary Unix sockets (`strata-*.sock`) for the host Strata inference bridge |
 | `image.fingerprint` | Hash used to decide whether `aivory build` needs to rebuild the image |
 | `agents.stamp` | Timestamp bumped by `aivory update` to force refreshing agent CLI layers |
 
@@ -68,6 +69,7 @@ Some profile fields are intentionally kept out of the wizard UI and can be edite
 - **`[[mounts]]`**: agnostic extra host mounts (`source`, `target`, `mode = "ro"|"rw"`, optional `apply_masks`, optional `description`). Directory mounts are secret-masked automatically unless `apply_masks = false`. Single-file mounts default to `apply_masks = false` and can intentionally overlay a file inside a repo/directory without colliding with masks.
 - **`[env]`**: non-secret custom environment variables injected into the agent container (protected keys like `HOME`, `PATH`, `HTTP_PROXY`, `SSH_AUTH_SOCK`, `AIVORY_*`, and provider API keys are rejected).
 - **`[ssh]`**: dedicated agent SSH identity (`enabled`, `mode = "agent"|"mount"`, `key_path`, `config_path`, `config_d_dir`, `known_hosts_path`, `strict_host_key_checking = "accept-new"|"yes"`, `allowed_hosts`).
+- **`[strata]`**: host-side [Strata](https://github.com/Niko1221/Strata) local inference settings (`enabled`, `port = 8080`, `family`, `model`, `context = "32k"`, `auto_start = true`, `extra_args = []`). Used when launching with `aivory <agent> --strata` (supported agents: `opencode`, `claude`, `codex`).
 - **`image` / `proxy_image`**: override the sandbox image tag or Squid proxy image (`docker.io/ubuntu/squid:latest`).
 - **`agents.<id>.version` / `agents.<id>.effort`**: pin a specific agent CLI version or initial reasoning effort.
 - **`toolchain.pip_requirements` / `toolchain.pip_extra_args`**: host paths to `requirements.txt` files staged into the build context and installed into `/opt/venv` (with optional `pip` flags like `["--no-binary", "lxml,xmlsec"]`); editing a `requirements.txt` file automatically updates `image.fingerprint` and triggers a rebuild.
@@ -172,7 +174,7 @@ aivory logs <target>   # follow output (ANSI escape codes stripped)
 
 ## State & Persistence
 
-- **Agent home volumes**: each agent gets a persistent named Podman volume (`home_claude`, `home_codex`, `home_agy`) storing login tokens/OAuth state, CLI caches, and `session-git`.
+- **Agent home volumes**: each agent gets a persistent named Podman volume (`home_claude`, `home_codex`, `home_agy`, `home_opencode`) storing login tokens/OAuth state, CLI caches, and `session-git`.
 - **Persistent memory**: when `persistent_memory = true`, native agent memory directories are bind-mounted from `~/.local/state/aivory/<profile>/memory/<agent>/` so memories survive volume resets while staying outside all repositories.
 - **Model & effort persistence**:
   - `entrypoint.sh` records the last profile-supplied `MODEL`/`EFFORT` in `~/.aivory/last-profile-model` and `~/.aivory/last-profile-effort`.
@@ -192,3 +194,17 @@ aivory logs <target>   # follow output (ANSI escape codes stripped)
   - Pass `--record` to save videos under `~/.local/state/aivory/<profile>/browser/<agent>/recordings/`, `--no-open` to skip opening the viewer URL, `--print` for non-interactive runs, or `--slow <ms>` to tune Playwright `slowMo`.
 - **Image-only clipboard bridge (`clipboard_images = true`)**:
   - During interactive `agent`/`shell` sessions, `aivory` starts a host-side Unix socket bridge that serves **only image MIME types** (`wl-paste` / `xclip` wrappers inside the container), allowing `Ctrl+V` screenshot pasting without exposing text clipboard contents.
+
+---
+
+## Local Inference with Strata (`--strata`)
+
+`aivory` integrates with a native host [Strata](https://github.com/Niko1221/Strata) server using the same Unix-socket bridge pattern as the clipboard and SSH bridges:
+
+- **Security model**: Strata runs on the host (no GPU device passthrough into the rootless container). When you launch `aivory opencode --strata` (or `claude`/`codex`), `strata_bridge.py` opens a `0600` Unix socket under `state_dir/strata/` that forwards strictly to `127.0.0.1:<port>` on the host. Inside the container, `entrypoint.sh` maps that socket back to `127.0.0.1:<port>` via `socat`, skips Squid (`proxy-<agent>`), and unsets HTTP/HTTPS proxy env vars so the session stays fully offline on an `internal: true` network.
+- **AMD hardware focus (`aivory strata`)**:
+  - `gfx1100` / `gfx1101` / `gfx1102` (e.g., **Radeon RX 7800 XT**): supported discrete RDNA 3 VRAM + system RAM MoE offloading.
+  - `gfx1150` (e.g., **Ryzen AI 7 PRO 360 / Strix Point APU**): experimental RDNA 3.5 APU target; `aivory` automatically passes `STRATA_EXPERIMENTAL_GFX1150=1` when launching Strata and recommends Linux kernel >= 6.10.
+  - `aivory strata setup` checks `/dev/kfd`, `/dev/dri/renderD*`, and `render`/`video` groups (printing the `sudo usermod` command if missing without ever invoking `sudo`), installs Strata as your user, and verifies `strata --version`.
+  - `aivory strata models` evaluates candidate families/quants using `strata launch --plan --output json` when available (with a VRAM/GTT + RAM heuristic fallback); `aivory strata use <family> <model>` saves your choice into the active profile's `[strata]` section.
+- **OpenCode offline config**: when `opencode` is installed in the image, `@ai-sdk/openai-compatible` is pre-baked alongside `@opencode/cli` so `aivory opencode --strata` works without internet access. Generated `opencode.json` enforces ordered `permissions` (denies emitted last) matching your mounted repos and secret masks.

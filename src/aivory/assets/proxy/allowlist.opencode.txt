@@ -1,0 +1,8 @@
+# Only domains reachable from the `opencode` container (one per line).
+# A leading dot also matches subdomains.
+api.anthropic.com
+api.openai.com
+openrouter.ai
+generativelanguage.googleapis.com
+models.dev
+opencode.ai

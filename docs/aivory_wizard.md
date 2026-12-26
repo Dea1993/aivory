@@ -61,9 +61,13 @@ Use this tab to pass indispensable host files or directories that live **outside
 
 ### 3. Agents
 
-- **AI agents to install**: choose one or more of **Claude Code** (`claude`), **Codex** (`codex`), and **Antigravity CLI** (`agy`). Only selected agents are installed into the container image so builds stay small.
-- **Default agent**: agent started when running bare `aivory` without specifying `claude`, `codex`, or `agy`.
+- **AI agents to install**: choose one or more of **Claude Code** (`claude`), **Codex** (`codex`), **Antigravity CLI** (`agy`), and **OpenCode** (`opencode`). Only selected agents are installed into the container image so builds stay small.
+- **Default agent**: agent started when running bare `aivory` without specifying `claude`, `codex`, `agy`, or `opencode`.
 - **Models (optional)**: initial default model for each agent (leave empty to use the CLI's own default). If you later switch models interactively inside an agent (e.g., `/model`), `aivory` remembers that choice across restarts until you explicitly change the model here via `aivory config`.
+- **Local inference — Strata (AMD)**:
+  - **Enable Strata local inference**: marks `[strata].enabled = true` in the profile (you can still pass `--strata` on any launch of `opencode`, `claude`, or `codex`).
+  - **Auto-start Strata host server**: automatically starts Strata on the host when launching `aivory <agent> --strata` if `127.0.0.1:<port>` is not yet reachable.
+  - **Port / Family / Model / Context**: defaults to port `8080` and context `32k`. Use `aivory strata setup` and `aivory strata models` on the host to inspect AMD GPU readiness and pick a model matching your VRAM/GTT and RAM.
 
 ### 4. Toolchain
 

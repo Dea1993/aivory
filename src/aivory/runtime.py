@@ -227,8 +227,9 @@ def start_services(
     *,
     force_squid: bool = False,
     compose_file: Path | None = None,
+    use_strata: bool = False,
 ) -> None:
-    use_squid = force_squid or (not profile.network.internet_access)
+    use_squid = force_squid or (not profile.network.internet_access and not use_strata)
     targets = ([f"proxy-{agent}"] if use_squid else []) + list(profile.enabled_services())
     if not targets:
         return
@@ -431,6 +432,94 @@ class SshBridge:
                 setattr(self, path_attr, None)
 
 
+class StrataBridge:
+    """Host-side Unix-socket bridge forwarding to local host Strata inference."""
+
+    def __init__(self, profile: Profile, sdir: Path, *, enabled: bool = False) -> None:
+        self.profile = profile
+        self.sdir = sdir
+        self.enabled = enabled
+        self._proc: subprocess.Popen[bytes] | None = None
+        self._host_sock: Path | None = None
+
+    def __enter__(self) -> dict[str, str]:
+        if not self.enabled:
+            return {}
+        from . import strata as strata_mod
+
+        port = self.profile.strata.port
+        if not strata_mod.is_strata_reachable(port):
+            if self.profile.strata.auto_start:
+                strata_mod.ensure_strata_running(self.profile)
+            else:
+                raise AivoryRuntimeError(
+                    f"Strata is not reachable on 127.0.0.1:{port}. "
+                    "Start it with `aivory strata up` or set `strata.auto_start = true`."
+                )
+
+        models = strata_mod.query_strata_models(port)
+        model_id = (
+            models[0]
+            if models
+            else (self.profile.strata.model.strip() or "strata-local")
+        )
+
+        bridge_script = ASSETS_DIR / "strata_bridge.py"
+        if not bridge_script.is_file():
+            raise AivoryRuntimeError(f"Missing Strata bridge script: {bridge_script}")
+        if not shutil.which("python3"):
+            raise AivoryRuntimeError("python3 is required on the host to run the Strata bridge.")
+
+        strata_dir = self.sdir / "strata"
+        strata_dir.mkdir(parents=True, exist_ok=True)
+        os.chmod(strata_dir, 0o700)
+        sock_name = f"strata-{os.getpid()}.sock"
+        sock_path = strata_dir / sock_name
+        try:
+            sock_path.unlink()
+        except FileNotFoundError:
+            pass
+
+        self._host_sock = sock_path
+        self._proc = subprocess.Popen(
+            ["python3", "-I", str(bridge_script), str(sock_path), str(port)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        try:
+            for _ in range(30):
+                if sock_path.exists():
+                    return {
+                        "AIVORY_STRATA": "1",
+                        "AIVORY_STRATA_PORT": str(port),
+                        "AIVORY_STRATA_SOCK": f"/var/lib/aivory-strata/{sock_name}",
+                        "AIVORY_STRATA_MODEL": model_id,
+                    }
+                if self._proc.poll() is not None:
+                    break
+                time.sleep(0.1)
+            raise AivoryRuntimeError("Could not start host Strata Unix-socket bridge.")
+        except Exception:
+            self.__exit__(None, None, None)
+            raise
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        if self._proc is not None:
+            self._proc.terminate()
+            try:
+                self._proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                self._proc.kill()
+                self._proc.wait()
+            self._proc = None
+        if self._host_sock is not None:
+            try:
+                self._host_sock.unlink()
+            except FileNotFoundError:
+                pass
+            self._host_sock = None
+
+
 def run_in_container(
     profile: Profile,
     sdir: Path,
@@ -444,6 +533,7 @@ def run_in_container(
     repo_name: str | None = None,
     compose_file: Path | None = None,
     force_squid: bool = False,
+    use_strata: bool = False,
 ) -> int:
     interactive = sys.stdin.isatty() and sys.stdout.isatty()
     tflag = [] if interactive else ["-T"]
@@ -453,10 +543,16 @@ def run_in_container(
             env_flags.extend(["-e", f"{k}={v}"])
 
     eff_profile = profile.with_squid_override() if (force_squid and profile.network.internet_access) else profile
-    with ClipboardBridge(profile, sdir, interactive, mode) as clip_sock, SshBridge(eff_profile, sdir) as ssh_env:
+    with (
+        ClipboardBridge(profile, sdir, interactive, mode) as clip_sock,
+        SshBridge(eff_profile, sdir) as ssh_env,
+        StrataBridge(profile, sdir, enabled=use_strata) as strata_env,
+    ):
         if clip_sock:
             env_flags.extend(["-e", f"AIVORY_CLIPBOARD_SOCK={clip_sock}"])
         for k, v in ssh_env.items():
+            env_flags.extend(["-e", f"{k}={v}"])
+        for k, v in strata_env.items():
             env_flags.extend(["-e", f"{k}={v}"])
         wdir = resolve_workdir(profile, cwd=cwd, repo_name=repo_name)
         cmd = compose_cmd(
@@ -495,6 +591,7 @@ def run_browser(
     repo_name: str | None = None,
     compose_file: Path | None = None,
     force_squid: bool = False,
+    use_strata: bool = False,
 ) -> int:
     if not profile.features.browser_live:
         raise AivoryRuntimeError(
@@ -549,6 +646,7 @@ def run_browser(
             repo_name=repo_name,
             compose_file=compose_file,
             force_squid=force_squid,
+            use_strata=use_strata,
         )
     finally:
         subprocess.run(
@@ -645,6 +743,7 @@ def run_doctor(
     agent: str | None = None,
     *,
     force_squid: bool = False,
+    use_strata: bool = False,
 ) -> int:
     agents = [agent] if agent else profile.enabled_agents()
     _, artifacts = prepare(profile, sdir, scan_keys=True, force_squid=force_squid)
@@ -659,10 +758,16 @@ def run_doctor(
             aid,
             force_squid=force_squid,
             compose_file=artifacts.compose_path,
+            use_strata=use_strata,
         )
-        with SshBridge(eff_profile, sdir) as ssh_env:
+        with (
+            SshBridge(eff_profile, sdir) as ssh_env,
+            StrataBridge(profile, sdir, enabled=use_strata) as strata_env,
+        ):
             env_flags: list[str] = []
             for k, v in ssh_env.items():
+                env_flags.extend(["-e", f"{k}={v}"])
+            for k, v in strata_env.items():
                 env_flags.extend(["-e", f"{k}={v}"])
             cmd = compose_cmd(
                 sdir,
@@ -816,6 +921,14 @@ def show_status(
         if profile.ssh.enabled
         else "disabled"
     )
+    strata_desc = (
+        f"enabled (port: {profile.strata.port}, "
+        f"family: {profile.strata.family or '-'}, "
+        f"model: {profile.strata.model or '-'}, "
+        f"auto_start: {'yes' if profile.strata.auto_start else 'no'})"
+        if profile.strata.enabled
+        else f"disabled (use --strata with port {profile.strata.port})"
+    )
     lines.extend([
         f"toolchains    : {', '.join(profile.effective_toolchains())}",
         f"sidecars      : {', '.join(profile.enabled_services()) or 'none'}",
@@ -824,6 +937,7 @@ def show_status(
         f"network       : {net_desc}",
         f"inner sandbox : {sbx_desc}",
         f"ssh           : {ssh_desc}",
+        f"strata        : {strata_desc}",
         f"browser live  : {'enabled' if profile.features.browser_live else 'disabled'}",
         f"state dir     : {sdir}",
         f"secret masks  : {len(report.dirs_masked)} dirs, {len(report.files_masked)} files, {len(report.readonly_paths)} readonly",
@@ -872,4 +986,11 @@ def down(sdir: Path, provider: str) -> int:
                     f.unlink()
                 except OSError:
                     pass
+    strata_dir = sdir / "strata"
+    if strata_dir.is_dir():
+        for sock in strata_dir.glob("strata-*.sock"):
+            try:
+                sock.unlink()
+            except OSError:
+                pass
     return rc

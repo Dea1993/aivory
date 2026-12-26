@@ -30,6 +30,7 @@ from aivory.schema import (
     SandboxConfig,
     ServiceConfig,
     SshConfig,
+    StrataConfig,
     ToolchainConfig,
     default_profile,
 )
@@ -744,6 +745,58 @@ class TestGenerator(unittest.TestCase):
             req_file.write_text("requests==2.32.3\n", encoding="utf-8")
             art2 = generate_all(p, sdir)
             self.assertNotEqual(art1.image_fingerprint, art2.image_fingerprint)
+
+    def test_opencode_and_strata_generation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "app"
+            repo.mkdir()
+            sdir = root / "state"
+
+            p = default_profile("ocprof", repos=[RepoConfig(path=str(repo), name="app", mode="rw")])
+            p.agents["claude"].enabled = False
+            p.agents["opencode"].enabled = True
+            p.default_agent = "opencode"
+            p.features.browser_live = True
+            p.features.persistent_memory = True
+            p.strata = StrataConfig(enabled=True, port=8095, family="qwen", model="q2_0", context="32k")
+
+            art = generate_all(p, sdir)
+            df = art.dockerfile_path.read_text(encoding="utf-8")
+            self.assertIn("@opencode/cli@latest", df)
+            self.assertIn("@ai-sdk/openai-compatible", df)
+            self.assertIn("/home/agent/.config /home/agent/.config/opencode", df)
+            self.assertIn("/home/agent/.cache /home/agent/.cache/opencode", df)
+            self.assertIn("/home/agent/.local /home/agent/.local/share /home/agent/.local/share/opencode", df)
+            self.assertIn("/home/agent/.local/state /home/agent/.local/state/opencode", df)
+
+            compose = yaml.safe_load(art.compose_path.read_text(encoding="utf-8"))
+            self.assertIn("opencode", compose["services"])
+            oc_vols = compose["services"]["opencode"]["volumes"]
+            self.assertTrue(any(v.endswith(":/var/lib/aivory-strata:ro") for v in oc_vols))
+            self.assertTrue(any(v.endswith(":/home/agent/.local/share/opencode") for v in oc_vols))
+            self.assertTrue((sdir / "strata").is_dir())
+            self.assertTrue((sdir / "memory" / "opencode").is_dir())
+
+            oc_cfg_path = art.generated_dir / "opencode" / "opencode.json"
+            self.assertTrue(oc_cfg_path.is_file())
+            oc_cfg = json.loads(oc_cfg_path.read_text(encoding="utf-8"))
+            self.assertFalse(oc_cfg["autoupdate"])
+            self.assertEqual(oc_cfg["instructions"], ["/home/agent/.config/opencode/AGENTS.md"])
+            self.assertIn("playwright", oc_cfg["mcp"])
+            # Last matching rule wins: secret read denies and config write denies must come after broad allows
+            perms = oc_cfg["permissions"]
+            allow_read_idx = max(i for i, r in enumerate(perms) if r["action"] == "read" and r["effect"] == "allow")
+            deny_env_idx = next(i for i, r in enumerate(perms) if r["action"] == "read" and r["resource"] == "**/.env" and r["effect"] == "deny")
+            self.assertGreater(deny_env_idx, allow_read_idx)
+            allow_write_idx = max(i for i, r in enumerate(perms) if r["action"] == "write" and r["effect"] == "allow")
+            deny_cfg_idx = next(i for i, r in enumerate(perms) if r["action"] == "write" and r["resource"] == "**/.opencode/**" and r["effect"] == "deny")
+            self.assertGreater(deny_cfg_idx, allow_write_idx)
+
+            amd = render_agents_md(p)
+            self.assertIn("Local inference (Strata)", amd)
+            self.assertIn("8095", amd)
+            self.assertIn("qwen/q2_0", amd)
 
 
 if __name__ == "__main__":

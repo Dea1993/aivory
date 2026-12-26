@@ -33,6 +33,7 @@ FORBIDDEN_MOUNT_TARGETS = (
     "/etc/antigravity",
     "/home/agent/.aivory",
     "/var/lib/aivory-ssh",
+    "/var/lib/aivory-strata",
     "/var/lib/aivory-memory",
     "/var/lib/aivory-clipboard",
     "/var/lib/aivory-browser",
@@ -138,6 +139,18 @@ class SshConfig:
     known_hosts_path: str = ""
     strict_host_key_checking: str = "accept-new"  # "yes" | "accept-new"
     allowed_hosts: list[str] = field(default_factory=list)
+
+
+@dataclass
+class StrataConfig:
+    enabled: bool = False
+    port: int = 8080
+    preset: str = ""
+    family: str = ""
+    model: str = ""
+    context: str = "32k"
+    auto_start: bool = True
+    extra_args: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -310,6 +323,7 @@ class Profile:
     mounts: list[MountConfig] = field(default_factory=list)
     env: dict[str, str] = field(default_factory=dict)
     ssh: SshConfig = field(default_factory=SshConfig)
+    strata: StrataConfig = field(default_factory=StrataConfig)
 
     def with_squid_override(self) -> Profile:
         """Return a copy of this profile with egress restricted via Squid."""
@@ -655,6 +669,20 @@ class Profile:
                     if not port_part.isdigit() or not (1 <= int(port_part) <= 65535):
                         errors.append(f"ssh.allowed_hosts: invalid port in '{entry}'.")
 
+        if not (1 <= self.strata.port <= 65535):
+            errors.append(f"strata.port: invalid port {self.strata.port} (expected 1..65535).")
+        elif self.strata.enabled and self.strata.port in used_ports:
+            errors.append(
+                f"Port conflict: local port {self.strata.port} is used by both '{used_ports[self.strata.port]}' and 'strata'."
+            )
+        for st_field in ("preset", "family", "model", "context"):
+            st_val = getattr(self.strata, st_field)
+            if st_val and ("'" in st_val or "\n" in st_val or "\t" in st_val):
+                errors.append(f"strata.{st_field}: must not contain quotes, newlines, or tabs.")
+        for st_arg in self.strata.extra_args:
+            if "'" in st_arg or "\n" in st_arg or "\t" in st_arg:
+                errors.append("strata.extra_args: args must not contain quotes, newlines, or tabs.")
+
         return errors
 
     def check(self) -> None:
@@ -915,6 +943,21 @@ def profile_to_toml(profile: Profile) -> str:
         ],
     )
 
+    _emit_table(
+        lines,
+        "strata",
+        [
+            ("enabled", profile.strata.enabled),
+            ("port", profile.strata.port),
+            ("preset", profile.strata.preset),
+            ("family", profile.strata.family),
+            ("model", profile.strata.model),
+            ("context", profile.strata.context),
+            ("auto_start", profile.strata.auto_start),
+            ("extra_args", list(profile.strata.extra_args)),
+        ],
+    )
+
     return "\n".join(lines) + "\n"
 
 
@@ -1072,6 +1115,18 @@ def profile_from_toml(text: str) -> Profile:
         allowed_hosts=list(raw_ssh.get("allowed_hosts", [])),
     )
 
+    raw_strata = raw.get("strata", {})
+    strata = StrataConfig(
+        enabled=bool(raw_strata.get("enabled", False)),
+        port=int(raw_strata.get("port", 8080)),
+        preset=str(raw_strata.get("preset", "")),
+        family=str(raw_strata.get("family", "")),
+        model=str(raw_strata.get("model", "")),
+        context=str(raw_strata.get("context", "32k")),
+        auto_start=bool(raw_strata.get("auto_start", True)),
+        extra_args=[str(a) for a in raw_strata.get("extra_args", [])],
+    )
+
     return Profile(
         name=str(raw.get("name", "")),
         default_agent=str(raw.get("default_agent", "claude")),
@@ -1089,4 +1144,5 @@ def profile_from_toml(text: str) -> Profile:
         mounts=mounts,
         env=env,
         ssh=ssh,
+        strata=strata,
     )

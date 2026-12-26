@@ -39,6 +39,7 @@ from aivory.schema import (
     SandboxConfig,
     ServiceConfig,
     SshConfig,
+    StrataConfig,
     ToolchainConfig,
     ValidationError,
     default_profile,
@@ -52,7 +53,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 class TestCatalogAndAssets(unittest.TestCase):
     def test_version_and_registries_populated(self) -> None:
         self.assertTrue(__version__)
-        self.assertEqual(set(AGENTS), {"claude", "codex", "agy"})
+        self.assertEqual(set(AGENTS), {"claude", "codex", "agy", "opencode"})
         self.assertIn("python", TOOLCHAINS)
         self.assertIn("node", TOOLCHAINS)
         self.assertIn("playwright", TOOLCHAINS)
@@ -121,6 +122,7 @@ class TestSchemaAndToml(unittest.TestCase):
                 "claude": AgentConfig(enabled=True, version="latest", model="opus", effort="high"),
                 "codex": AgentConfig(enabled=True, version="1.2.3", model="o3", effort="medium"),
                 "agy": AgentConfig(enabled=False, version="latest", model="", effort=""),
+                "opencode": AgentConfig(enabled=False, version="latest", model="", effort=""),
             },
             toolchain=ToolchainConfig(
                 enabled=["python", "go", "pg-client"],
@@ -488,6 +490,53 @@ session_git = false
         bad = default_profile("badsvc", repos=[RepoConfig(path="/tmp/r")])
         bad.services["rabbitmq"] = ServiceConfig(enabled=True, mounts=["relative/target"])
         self.assertTrue(any("invalid mount" in e for e in bad.validate()))
+
+    def test_strata_config_round_trip_and_validation(self) -> None:
+        p = default_profile("stratap", repos=[RepoConfig(path="/tmp/r")])
+        p.strata = StrataConfig(
+            enabled=True,
+            port=8090,
+            preset="Office",
+            family="qwen",
+            model="q2_0",
+            context="64k",
+            auto_start=False,
+            extra_args=["--threads", "8"],
+        )
+        p.check()
+        reloaded = profile_from_toml(profile_to_toml(p))
+        self.assertEqual(reloaded.strata, p.strata)
+
+        # Backwards compatibility when [strata] is absent
+        legacy = profile_from_toml('name = "old"\n[[repos]]\npath = "/tmp/r"\n')
+        self.assertEqual(legacy.strata, StrataConfig())
+
+        # Invalid preset characters rejected
+        bad_preset = default_profile("badst0", repos=[RepoConfig(path="/tmp/r")])
+        bad_preset.strata = StrataConfig(preset="bad'preset")
+        self.assertTrue(any("strata.preset" in e for e in bad_preset.validate()))
+
+        # Invalid port
+        bad_port = default_profile("badst1", repos=[RepoConfig(path="/tmp/r")])
+        bad_port.strata = StrataConfig(enabled=True, port=70000)
+        self.assertTrue(any("strata.port" in e for e in bad_port.validate()))
+
+        # Port conflict with sidecar when enabled
+        conflict = default_profile("badst2", repos=[RepoConfig(path="/tmp/r")])
+        conflict.services["postgres"] = ServiceConfig(enabled=True, local_port=8080)
+        conflict.strata = StrataConfig(enabled=True, port=8080)
+        self.assertTrue(any("Port conflict" in e and "strata" in e for e in conflict.validate()))
+
+        # No conflict when strata is disabled
+        conflict.strata.enabled = False
+        self.assertEqual(conflict.validate(), [])
+
+        # Quotes/newlines rejected
+        bad_str = default_profile("badst3", repos=[RepoConfig(path="/tmp/r")])
+        bad_str.strata = StrataConfig(family="qwen'bad", extra_args=["--ok\nbad"])
+        errs = bad_str.validate()
+        self.assertTrue(any("strata.family" in e for e in errs))
+        self.assertTrue(any("strata.extra_args" in e for e in errs))
 
 
 class TestProfilesCrud(unittest.TestCase):

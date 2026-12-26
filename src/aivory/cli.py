@@ -6,7 +6,7 @@ import sys
 from pathlib import Path
 
 from . import __version__
-from .catalog import AGENTS, SERVICES
+from .catalog import AGENTS, SERVICES, STRATA_SUPPORTED_AGENTS
 from .profiles import (
     config_dir,
     configs_dir,
@@ -96,16 +96,224 @@ def _pick_agent(profile: Profile, args: list[str]) -> tuple[str, list[str]]:
     return profile.default_agent, args
 
 
+def _extract_flag(tokens: list[str], flag: str) -> tuple[bool, list[str]]:
+    """Extract a boolean flag before any `--` separator, preserving all other tokens."""
+    found = False
+    out: list[str] = []
+    for idx, tok in enumerate(tokens):
+        if tok == "--":
+            out.extend(tokens[idx:])
+            break
+        if tok == flag:
+            found = True
+        else:
+            out.append(tok)
+    return found, out
+
+
+def _check_strata_agent(agent: str, use_strata: bool) -> None:
+    if use_strata and agent not in STRATA_SUPPORTED_AGENTS:
+        supported = ", ".join(sorted(STRATA_SUPPORTED_AGENTS))
+        raise AivoryRuntimeError(
+            f"Agent '{agent}' does not support --strata yet. Supported agents: {supported}."
+        )
+
+
+def _cmd_strata(explicit_profile: str | None, rest: list[str]) -> int:
+    from . import strata as strata_mod
+
+    sub = rest[0] if rest else "status"
+    args = rest[1:]
+
+    if sub in ("-h", "--help", "help"):
+        print(
+            "Usage: aivory strata <subcommand> [options]\n\n"
+            "Subcommands (AMD GPU focus):\n"
+            "  setup [--yes] [--dry-run]        Check AMD GPU/drivers and install Strata\n"
+            "  doctor                           Show AMD hardware, ROCm/KFD, and Strata report\n"
+            "  models [--family F] [--context C] [--refresh] [--no-plan]\n"
+            "                                   List candidate models sized for your VRAM/RAM\n"
+            "  presets                          List saved Strata presets (`strata launch --list-presets`)\n"
+            "  use <model> [--family F] [--context C] [--port P]\n"
+            "  use <family> <model> [--context C] [--port P]\n"
+            "  use --preset <name> [--port P]\n"
+            "                                   Save Strata model/preset settings into the active profile\n"
+            "  up                               Start Strata server on the host\n"
+            "  down                             Stop Strata server on the host\n"
+            "  monitor [--web]                  Open Strata TUI monitor or web dashboard\n"
+            "  status                           Show Strata server status and loaded model"
+        )
+        return 0
+
+    if sub == "doctor":
+        hw = strata_mod.detect_amd_hardware()
+        port = 8080
+        try:
+            profile, _ = _resolve_profile(explicit_profile)
+            port = profile.strata.port
+        except (AivoryRuntimeError, FileNotFoundError, ValidationError):
+            pass
+        print(strata_mod.format_amd_doctor_report(hw, port=port))
+        return 0
+
+    if sub == "setup":
+        assume_yes = False
+        dry_run = False
+        for tok in args:
+            if tok in ("-y", "--yes"):
+                assume_yes = True
+            elif tok == "--dry-run":
+                dry_run = True
+            else:
+                return _die(f"strata setup: unknown option {tok}")
+        if not dry_run:
+            ensure_not_root()
+        return strata_mod.run_strata_setup(assume_yes=assume_yes, dry_run=dry_run)
+
+    if sub == "models":
+        family: str | None = None
+        context = "32k"
+        use_plan = True
+        refresh = False
+        i = 0
+        while i < len(args):
+            tok = args[i]
+            if tok == "--family" and i + 1 < len(args):
+                family = args[i + 1]; i += 2
+            elif tok == "--context" and i + 1 < len(args):
+                context = args[i + 1]; i += 2
+            elif tok == "--refresh":
+                refresh = True; i += 1
+            elif tok == "--no-plan":
+                use_plan = False; i += 1
+            else:
+                return _die(f"strata models: unknown option {tok}")
+        hw = strata_mod.detect_amd_hardware()
+        print(
+            strata_mod.format_models_table(
+                hw,
+                family=family,
+                context=context,
+                use_plan=use_plan,
+                refresh=refresh,
+            )
+        )
+        return 0
+
+    if sub == "presets":
+        print(strata_mod.list_strata_presets())
+        return 0
+
+    if sub == "use":
+        positional: list[str] = []
+        preset: str | None = None
+        family_opt: str | None = None
+        context: str | None = None
+        port: int | None = None
+        i = 0
+        while i < len(args):
+            tok = args[i]
+            if tok == "--preset" and i + 1 < len(args):
+                preset = args[i + 1]; i += 2
+            elif tok == "--family" and i + 1 < len(args):
+                family_opt = args[i + 1]; i += 2
+            elif tok == "--context" and i + 1 < len(args):
+                context = args[i + 1]; i += 2
+            elif tok == "--port" and i + 1 < len(args):
+                port = int(args[i + 1]); i += 2
+            elif tok.startswith("-"):
+                return _die(f"strata use: unknown option {tok}")
+            else:
+                positional.append(tok); i += 1
+
+        profile, _ = _resolve_profile(explicit_profile)
+        if preset is not None:
+            if positional:
+                return _die("usage: aivory strata use --preset <name> [--port P]")
+            profile.strata.enabled = True
+            profile.strata.preset = preset
+            if port is not None:
+                profile.strata.port = port
+            path = save_profile(profile)
+            print(
+                f"Saved Strata config to {path}: "
+                f"preset={profile.strata.preset} port={profile.strata.port}"
+            )
+            return 0
+
+        if len(positional) == 1:
+            family = family_opt if family_opt is not None else ""
+            model = positional[0]
+        elif len(positional) == 2 and family_opt is None:
+            family = positional[0]
+            model = positional[1]
+        else:
+            return _die(
+                "usage: aivory strata use <model> [--family F] [--context C] [--port P] "
+                "| <family> <model> [--context C] [--port P] "
+                "| --preset <name> [--port P]"
+            )
+
+        profile.strata.enabled = True
+        profile.strata.preset = ""
+        profile.strata.family = family
+        profile.strata.model = model
+        if context is not None:
+            profile.strata.context = context
+        if port is not None:
+            profile.strata.port = port
+        path = save_profile(profile)
+        print(
+            f"Saved Strata config to {path}: "
+            f"family={profile.strata.family or '-'} model={profile.strata.model} "
+            f"context={profile.strata.context} port={profile.strata.port}"
+        )
+        return 0
+
+    if sub == "up":
+        profile, _ = _resolve_profile(explicit_profile)
+        strata_mod.start_strata(profile)
+        return 0
+
+    if sub == "down":
+        profile, _ = _resolve_profile(explicit_profile)
+        strata_mod.stop_strata(profile)
+        return 0
+
+    if sub == "monitor":
+        web = False
+        for tok in args:
+            if tok == "--web":
+                web = True
+            else:
+                return _die(f"strata monitor: unknown option {tok}")
+        port = 8080
+        try:
+            profile, _ = _resolve_profile(explicit_profile)
+            port = profile.strata.port
+        except (AivoryRuntimeError, FileNotFoundError, ValidationError):
+            pass
+        return strata_mod.open_strata_monitor(port=port, web=web)
+
+    if sub == "status":
+        profile, _ = _resolve_profile(explicit_profile)
+        print(strata_mod.format_strata_status(profile))
+        return 0
+
+    return _die(f"unknown strata subcommand: {sub}")
+
+
 def _print_help(explicit_profile: str | None) -> int:
     lines = [
         f"aivory {__version__} — polymorphic rootless Podman sandbox for coding agents",
         "",
-        "Usage: aivory [-p <profile>] [-r <repo>] [--squid] <command> [args...]",
+        "Usage: aivory [-p <profile>] [-r <repo>] [--squid] [--strata] <command> [args...]",
         "",
         "Global options:",
         "  -p, --profile <name>           Select profile",
         "  -r, --repo <name>              Select initial repository",
         "  --squid                        Force Squid egress restriction for this session only",
+        "  --strata                       Connect agent to local host Strata inference server",
         "",
         "Profile & setup:",
         "  init [name] [--fresh]          Create a profile with the TUI wizard (resumes draft)",
@@ -118,16 +326,19 @@ def _print_help(explicit_profile: str | None) -> int:
         "  profile rm-repo <name>         Remove a repository from the profile",
         "  ssh-keygen [profile] [--out P] [--passphrase] [--force]",
         "                                 Generate a dedicated ed25519 SSH key for the agent",
+        "  strata setup|doctor|models|presets|use|up|down|monitor|status",
+        "                                 Manage local host Strata inference (AMD GPUs)",
         "",
         "Session & tools:",
-        "  [claude|codex|agy] [args...]   Start default or selected agent",
+        "  [claude|codex|agy|opencode] [--strata] [args...]",
+        "                                 Start default or selected agent",
         "  login [agent]                  Log in again (API key or account)",
-        "  shell|bash [agent]             Interactive bash inside the sandbox",
-        "  run [agent] -- <cmd...>        Run one command inside the sandbox",
+        "  shell|bash [agent] [--strata]  Interactive bash inside the sandbox",
+        "  run [agent] [--strata] -- <cmd...>  Run one command inside the sandbox",
         "  browser [agent] [opts] [prompt]  Agent with live noVNC browser",
         "  psql|mariadb|mysql|redis|valkey|mongosh [args...]  Sidecar CLI",
         "  logs [target] [tail args...]   Follow logs captured by `make <target>`",
-        "  doctor [agent]                 Run sandbox self-tests",
+        "  doctor [agent] [--strata]      Run sandbox self-tests",
         "  status                         Show profile status and running containers",
         "  build [--force]                (Re)build the sandbox image",
         "  update                         Pull latest images and update agent CLIs",
@@ -330,10 +541,11 @@ def _cmd_uninstall(
     explicit_profile: str | None,
     explicit_repo: str | None,
     force_squid: bool,
+    use_strata: bool = False,
 ) -> int:
-    if explicit_profile or explicit_repo or force_squid:
+    if explicit_profile or explicit_repo or force_squid or use_strata:
         return _die(
-            "uninstall removes all aivory data globally; do not pass -p/--profile, -r/--repo, or --squid "
+            "uninstall removes all aivory data globally; do not pass -p/--profile, -r/--repo, --squid, or --strata "
             "(use `aivory profile delete <name>` to remove one profile)."
         )
 
@@ -475,11 +687,16 @@ def main(argv: list[str] | None = None) -> int:
     explicit_profile: str | None = None
     explicit_repo: str | None = None
     force_squid = False
+    use_strata = False
 
-    while args and args[0] in ("-p", "--profile", "-r", "--repo", "--squid"):
+    while args and args[0] in ("-p", "--profile", "-r", "--repo", "--squid", "--strata"):
         flag = args[0]
         if flag == "--squid":
             force_squid = True
+            args = args[1:]
+            continue
+        if flag == "--strata":
+            use_strata = True
             args = args[1:]
             continue
         if len(args) < 2:
@@ -587,7 +804,11 @@ def main(argv: list[str] | None = None) -> int:
                 explicit_profile=explicit_profile,
                 explicit_repo=explicit_repo,
                 force_squid=force_squid,
+                use_strata=use_strata,
             )
+
+        if cmd == "strata":
+            return _cmd_strata(explicit_profile, rest)
 
         if cmd == "ssh-keygen":
             out_path: str | None = None
@@ -670,11 +891,23 @@ def main(argv: list[str] | None = None) -> int:
                 )
 
         if cmd == "doctor":
-            agent_arg = rest[0] if rest else None
+            post_strata, d_rest = _extract_flag(rest, "--strata")
+            eff_strata = use_strata or post_strata
+            agent_arg = d_rest[0] if d_rest else None
             if agent_arg and agent_arg not in profile.enabled_agents():
                 return _die(f"Agent '{agent_arg}' is not enabled in profile '{profile.name}'.")
+            if eff_strata:
+                for aid in ([agent_arg] if agent_arg else profile.enabled_agents()):
+                    _check_strata_agent(aid, eff_strata)
             _notice_squid()
-            return run_doctor(profile, sdir, provider, agent=agent_arg, force_squid=force_squid)
+            return run_doctor(
+                profile,
+                sdir,
+                provider,
+                agent=agent_arg,
+                force_squid=force_squid,
+                use_strata=eff_strata,
+            )
 
         if cmd == "proxy-log":
             agent, _ = _pick_agent(profile, rest)
@@ -708,7 +941,10 @@ def main(argv: list[str] | None = None) -> int:
             )
 
         if cmd in ("shell", "bash"):
-            agent, _ = _pick_agent(profile, rest)
+            post_strata, s_rest = _extract_flag(rest, "--strata")
+            eff_strata = use_strata or post_strata
+            agent, _ = _pick_agent(profile, s_rest)
+            _check_strata_agent(agent, eff_strata)
             _notice_squid()
             _, artifacts = prepare(profile, sdir, force_squid=force_squid)
             ensure_image(profile, sdir, provider, artifacts)
@@ -719,6 +955,7 @@ def main(argv: list[str] | None = None) -> int:
                 agent,
                 force_squid=force_squid,
                 compose_file=artifacts.compose_path,
+                use_strata=eff_strata,
             )
             return run_in_container(
                 profile,
@@ -729,6 +966,7 @@ def main(argv: list[str] | None = None) -> int:
                 repo_name=explicit_repo,
                 compose_file=artifacts.compose_path,
                 force_squid=force_squid,
+                use_strata=eff_strata,
             )
 
         if cmd == "login":
@@ -756,11 +994,14 @@ def main(argv: list[str] | None = None) -> int:
             )
 
         if cmd == "run":
-            agent, r_args = _pick_agent(profile, rest)
+            post_strata, r_tokens = _extract_flag(rest, "--strata")
+            eff_strata = use_strata or post_strata
+            agent, r_args = _pick_agent(profile, r_tokens)
+            _check_strata_agent(agent, eff_strata)
             if r_args and r_args[0] == "--":
                 r_args = r_args[1:]
             if not r_args:
-                return _die("usage: aivory run [agent] -- <command...>")
+                return _die("usage: aivory run [agent] [--strata] -- <command...>")
             _notice_squid()
             _, artifacts = prepare(profile, sdir, force_squid=force_squid)
             ensure_image(profile, sdir, provider, artifacts)
@@ -771,6 +1012,7 @@ def main(argv: list[str] | None = None) -> int:
                 agent,
                 force_squid=force_squid,
                 compose_file=artifacts.compose_path,
+                use_strata=eff_strata,
             )
             return run_in_container(
                 profile,
@@ -782,11 +1024,15 @@ def main(argv: list[str] | None = None) -> int:
                 repo_name=explicit_repo,
                 compose_file=artifacts.compose_path,
                 force_squid=force_squid,
+                use_strata=eff_strata,
             )
 
         if cmd in AGENTS:
             if cmd not in profile.enabled_agents():
                 return _die(f"Agent '{cmd}' is not enabled in profile '{profile.name}'.")
+            post_strata, agent_rest = _extract_flag(rest, "--strata")
+            eff_strata = use_strata or post_strata
+            _check_strata_agent(cmd, eff_strata)
             _notice_squid()
             _, artifacts = prepare(profile, sdir, force_squid=force_squid)
             ensure_image(profile, sdir, provider, artifacts)
@@ -797,6 +1043,7 @@ def main(argv: list[str] | None = None) -> int:
                 cmd,
                 force_squid=force_squid,
                 compose_file=artifacts.compose_path,
+                use_strata=eff_strata,
             )
             return run_in_container(
                 profile,
@@ -804,14 +1051,18 @@ def main(argv: list[str] | None = None) -> int:
                 provider,
                 cmd,
                 "agent",
-                rest,
+                agent_rest,
                 repo_name=explicit_repo,
                 compose_file=artifacts.compose_path,
                 force_squid=force_squid,
+                use_strata=eff_strata,
             )
 
         # Bare `aivory [args...]` runs default agent.
         agent = profile.default_agent
+        post_strata, bare_args = _extract_flag(args, "--strata")
+        eff_strata = use_strata or post_strata
+        _check_strata_agent(agent, eff_strata)
         _notice_squid()
         _, artifacts = prepare(profile, sdir, force_squid=force_squid)
         ensure_image(profile, sdir, provider, artifacts)
@@ -822,6 +1073,7 @@ def main(argv: list[str] | None = None) -> int:
             agent,
             force_squid=force_squid,
             compose_file=artifacts.compose_path,
+            use_strata=eff_strata,
         )
         return run_in_container(
             profile,
@@ -829,10 +1081,11 @@ def main(argv: list[str] | None = None) -> int:
             provider,
             agent,
             "agent",
-            args,
+            bare_args,
             repo_name=explicit_repo,
             compose_file=artifacts.compose_path,
             force_squid=force_squid,
+            use_strata=eff_strata,
         )
 
     except (AivoryRuntimeError, ValidationError, FileNotFoundError, RuntimeError, ValueError) as exc:
